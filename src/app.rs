@@ -6,9 +6,10 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
 use ratatui::DefaultTerminal;
 
+use crate::apps::{AppSort, InstalledApp};
 use crate::config::Config;
 use crate::platform::SystemProfile;
 use crate::packages::{list_installed, Package, PkgSort};
@@ -25,41 +26,58 @@ pub enum Tab {
     Directories,
     Targets,
     Packages,
+    /// Installed applications with deep uninstall. Only on platforms whose
+    /// backend sets `Platform::HAS_APPS`.
+    Apps,
     SysInfo,
     Log,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 5] = [Tab::Directories, Tab::Targets, Tab::Packages, Tab::SysInfo, Tab::Log];
+    const WITH_APPS: [Tab; 6] = [
+        Tab::Directories,
+        Tab::Targets,
+        Tab::Packages,
+        Tab::Apps,
+        Tab::SysInfo,
+        Tab::Log,
+    ];
+    const WITHOUT_APPS: [Tab; 5] =
+        [Tab::Directories, Tab::Targets, Tab::Packages, Tab::SysInfo, Tab::Log];
+
+    /// Tabs shown on this platform, in order (number keys index into this).
+    pub fn all() -> &'static [Tab] {
+        if crate::platform::has_apps() {
+            &Self::WITH_APPS
+        } else {
+            &Self::WITHOUT_APPS
+        }
+    }
 
     pub fn title(self) -> &'static str {
         match self {
             Tab::Directories => "Directories",
             Tab::Targets => "Targets",
             Tab::Packages => "Packages",
+            Tab::Apps => "Apps",
             Tab::SysInfo => "System",
             Tab::Log => "Log",
         }
     }
 
+    fn step(self, by: isize) -> Tab {
+        let all = Self::all();
+        let n = all.len() as isize;
+        let i = all.iter().position(|t| *t == self).unwrap_or(0) as isize;
+        all[((i + by) % n + n) as usize % all.len()]
+    }
+
     fn next(self) -> Tab {
-        match self {
-            Tab::Directories => Tab::Targets,
-            Tab::Targets => Tab::Packages,
-            Tab::Packages => Tab::SysInfo,
-            Tab::SysInfo => Tab::Log,
-            Tab::Log => Tab::Directories,
-        }
+        self.step(1)
     }
 
     fn prev(self) -> Tab {
-        match self {
-            Tab::Directories => Tab::Log,
-            Tab::Targets => Tab::Directories,
-            Tab::Packages => Tab::Targets,
-            Tab::SysInfo => Tab::Packages,
-            Tab::Log => Tab::SysInfo,
-        }
+        self.step(-1)
     }
 }
 
@@ -158,6 +176,19 @@ pub struct App {
     pub pkg_loading: bool,
     pkg_rx: Option<Receiver<(Vec<Package>, Vec<String>)>>,
 
+    // Apps tab (macOS): application bundles + leftovers, loaded lazily.
+    pub apps: Vec<InstalledApp>,
+    /// Indices into `apps` after filter + sort.
+    pub app_view: Vec<usize>,
+    pub app_cursor: usize,
+    pub app_sort: AppSort,
+    pub app_filter: String,
+    pub app_filter_input: bool,
+    /// App ids (bundle paths) marked for deep uninstall.
+    pub app_marked: HashSet<String>,
+    pub app_loading: bool,
+    app_rx: Option<Receiver<(Vec<InstalledApp>, Vec<String>)>>,
+
     // Directories mark-and-delete: arbitrary paths flagged for bulk deletion,
     // separate from the curated Targets-tab targets.
     pub marked: Vec<Mark>,
@@ -179,6 +210,8 @@ pub struct App {
     pub session_freed: Vec<(Category, String, u64)>,
 
     pub show_help: bool,
+    /// Startup popup: the OS withholds a permission (macOS Full Disk Access).
+    pub access_issue: Option<crate::platform::AccessIssue>,
     pub status: String,
     pub status_kind: StatusKind,
     should_quit: bool,
@@ -219,6 +252,15 @@ impl App {
             pkg_marked: HashSet::new(),
             pkg_loading: false,
             pkg_rx: None,
+            apps: Vec::new(),
+            app_view: Vec::new(),
+            app_cursor: 0,
+            app_sort: AppSort::Size,
+            app_filter: String::new(),
+            app_filter_input: false,
+            app_marked: HashSet::new(),
+            app_loading: false,
+            app_rx: None,
             marked: Vec::new(),
             log: vec!["Silt started — nothing gets deleted without your say-so.".into()],
             log_scroll: 0,
@@ -229,6 +271,7 @@ impl App {
             session_reclaimed: 0,
             session_freed: Vec::new(),
             show_help: false,
+            access_issue: crate::platform::access_issue(),
             status: String::new(),
             status_kind: StatusKind::Info,
             should_quit: false,
@@ -255,13 +298,22 @@ impl App {
             }
 
             if event::poll(TICK)? {
-                if let Event::Key(key) = event::read()? {
-                    if key.kind == KeyEventKind::Press {
-                        self.handle_key(key.code, key.modifiers);
-                        // Redraw immediately after input for responsiveness.
-                        terminal.draw(|frame| ui::render(frame, &self))?;
-                        last_render = Instant::now();
+                let input = match event::read()? {
+                    Event::Key(key) if key.kind == KeyEventKind::Press => {
+                        Some((key.code, key.modifiers))
                     }
+                    Event::Mouse(m) => match m.kind {
+                        MouseEventKind::ScrollUp => Some((KeyCode::Up, KeyModifiers::NONE)),
+                        MouseEventKind::ScrollDown => Some((KeyCode::Down, KeyModifiers::NONE)),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some((code, mods)) = input {
+                    self.handle_key(code, mods);
+                    // Redraw immediately after input for responsiveness.
+                    terminal.draw(|frame| ui::render(frame, &self))?;
+                    last_render = Instant::now();
                 }
             }
 
@@ -452,6 +504,28 @@ impl App {
             }
         }
 
+        // App inventory results.
+        if let Some(rx) = &self.app_rx {
+            if let Ok((apps, warnings)) = rx.try_recv() {
+                for w in warnings {
+                    self.push_log(format!("apps: {w}"));
+                }
+                self.apps = apps;
+                self.app_loading = false;
+                self.app_rx = None;
+                self.recompute_app_view();
+                let total: u64 = self.apps.iter().map(|a| a.total_size()).sum();
+                self.set_status(
+                    StatusKind::Success,
+                    format!(
+                        "Found {} apps ({} including their leftovers).",
+                        self.apps.len(),
+                        crate::ui::human(total)
+                    ),
+                );
+            }
+        }
+
         // Cleanup execution log.
         if let Some(rx) = &self.cleanup_rx {
             let mut all_done = false;
@@ -495,6 +569,19 @@ impl App {
                                 ));
                             }
                             self.recompute_pkg_view();
+                        }
+                    }
+                } else if let Some(app_id) = id.strip_prefix("\0app:") {
+                    // Deep uninstall: drop the app once its bundle is gone,
+                    // even if a leftover failed (the app is uninstalled; the
+                    // log names what's left).
+                    if ok || !std::path::Path::new(app_id).exists() {
+                        if let Some(pos) = self.apps.iter().position(|a| a.id == app_id) {
+                            let a = self.apps.remove(pos);
+                            if reclaimed > 0 {
+                                self.session_freed.push((Category::Apps, a.name, reclaimed));
+                            }
+                            self.recompute_app_view();
                         }
                     }
                 } else if let Some(display) = id.strip_prefix("\0mark:") {
@@ -590,6 +677,32 @@ impl App {
             return;
         }
 
+        // The permission popup is modal: open settings, or acknowledge.
+        if self.access_issue.is_some() {
+            match code {
+                KeyCode::Char('o') | KeyCode::Char('O') => {
+                    match crate::platform::open_access_settings() {
+                        Ok(()) => self.set_status(
+                            StatusKind::Info,
+                            "Opened System Settings — after enabling, quit and reopen your terminal.",
+                        ),
+                        Err(e) => self.set_status(
+                            StatusKind::Error,
+                            format!("Couldn't open System Settings: {e}"),
+                        ),
+                    }
+                }
+                KeyCode::Enter | KeyCode::Esc | KeyCode::Char('a') | KeyCode::Char('A') => {
+                    self.access_issue = None;
+                    self.push_log(
+                        "Running without Full Disk Access: protected folders may be skipped or undercounted.",
+                    );
+                }
+                _ => {}
+            }
+            return;
+        }
+
         // The confirm overlay owns the keyboard: no tab switching, no quit,
         // nothing but an explicit yes/no.
         if self.confirm_pending {
@@ -605,6 +718,10 @@ impl App {
         // Filter typing captures everything (including q / Tab / digits).
         if self.tab == Tab::Packages && self.pkg_filter_input {
             self.handle_pkg_filter_key(code);
+            return;
+        }
+        if self.tab == Tab::Apps && self.app_filter_input {
+            self.handle_app_filter_key(code);
             return;
         }
 
@@ -625,11 +742,12 @@ impl App {
                 self.switch_tab(self.tab.prev());
                 return;
             }
-            KeyCode::Char('1') => { self.switch_tab(Tab::Directories); return; }
-            KeyCode::Char('2') => { self.switch_tab(Tab::Targets); return; }
-            KeyCode::Char('3') => { self.switch_tab(Tab::Packages); return; }
-            KeyCode::Char('4') => { self.switch_tab(Tab::SysInfo); return; }
-            KeyCode::Char('5') => { self.switch_tab(Tab::Log); return; }
+            KeyCode::Char(c @ '1'..='9') => {
+                if let Some(&tab) = Tab::all().get(c as usize - '1' as usize) {
+                    self.switch_tab(tab);
+                }
+                return;
+            }
             KeyCode::Char('t') => { self.cycle_theme(1); return; }
             KeyCode::Char('T') => { self.cycle_theme(-1); return; }
             // Global clean: one confirm dialog for everything marked in
@@ -642,6 +760,7 @@ impl App {
             Tab::Directories => self.handle_overview_key(code),
             Tab::Targets => self.handle_cache_key(code),
             Tab::Packages => self.handle_pkg_key(code),
+            Tab::Apps => self.handle_app_key(code),
             Tab::Log => self.handle_log_key(code),
             Tab::SysInfo => {}
         }
@@ -674,6 +793,9 @@ impl App {
         self.tab = tab;
         if tab == Tab::Packages && self.packages.is_empty() && !self.pkg_loading {
             self.start_pkg_load();
+        }
+        if tab == Tab::Apps && self.apps.is_empty() && !self.app_loading {
+            self.start_app_load();
         }
     }
 
@@ -838,17 +960,23 @@ impl App {
 
     /// True when anything is selected for deletion in any tab.
     pub fn has_selection(&self) -> bool {
-        !self.marked.is_empty() || !self.selected.is_empty() || !self.pkg_marked.is_empty()
+        !self.marked.is_empty()
+            || !self.selected.is_empty()
+            || !self.pkg_marked.is_empty()
+            || !self.app_marked.is_empty()
     }
 
     /// Number of selected items across all tabs.
     pub fn selection_count(&self) -> usize {
-        self.marked.len() + self.selected.len() + self.pkg_marked.len()
+        self.marked.len() + self.selected.len() + self.pkg_marked.len() + self.app_marked.len()
     }
 
     /// Estimated bytes freed if everything selected is cleaned.
     pub fn selection_total(&self) -> u64 {
-        self.marked_total() + self.selected_targets_total() + self.marked_pkgs_total()
+        self.marked_total()
+            + self.selected_targets_total()
+            + self.marked_pkgs_total()
+            + self.marked_apps_total()
     }
 
     /// True when cleaning the current selection needs sudo somewhere.
@@ -856,6 +984,7 @@ impl App {
         self.marked_needs_root()
             || self.selected_targets().iter().any(|t| t.needs_sudo())
             || self.pkg_marked_needs_root()
+            || self.app_marked_needs_root()
     }
 
     /// Global clean key: open the confirm dialog covering every selection.
@@ -867,7 +996,7 @@ impl App {
         if !self.has_selection() {
             self.set_status(
                 StatusKind::Warn,
-                "Nothing selected. Space marks items in Directories, Targets or Packages.",
+                "Nothing selected. Space marks items in any list tab.",
             );
             return;
         }
@@ -881,6 +1010,7 @@ impl App {
         self.scan_state == ScanState::Running
             || self.cleanup_running
             || self.pkg_loading
+            || self.app_loading
             || self.sizing_rx.is_some()
     }
 
@@ -1148,6 +1278,189 @@ impl App {
         }
     }
 
+    // ---- apps tab ----
+
+    /// Inventory apps on a background thread (sizing every bundle and its
+    /// leftovers takes a few seconds).
+    fn start_app_load(&mut self) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.app_loading = true;
+        self.app_rx = Some(rx);
+        self.set_status(StatusKind::Busy, "Taking inventory of apps and their leftovers…");
+        std::thread::Builder::new()
+            .name("silt-apps".into())
+            .spawn(move || {
+                let _ = tx.send(crate::apps::list_installed());
+            })
+            .expect("failed to spawn app inventory thread");
+    }
+
+    /// Rebuild the filtered + sorted view over `apps`.
+    pub fn recompute_app_view(&mut self) {
+        let filter = self.app_filter.to_lowercase();
+        let mut view: Vec<usize> = self
+            .apps
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| {
+                filter.is_empty()
+                    || a.name.to_lowercase().contains(&filter)
+                    || a.bundle_id.as_ref().is_some_and(|b| b.to_lowercase().contains(&filter))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let apps = &self.apps;
+        match self.app_sort {
+            AppSort::Size => view.sort_by_key(|&i| std::cmp::Reverse(apps[i].total_size())),
+            AppSort::LeastUsed => view.sort_by(|&a, &b| {
+                // Oldest launch first; unknown counts as never (top).
+                let (x, y) = (&apps[a], &apps[b]);
+                x.last_used
+                    .unwrap_or(0)
+                    .cmp(&y.last_used.unwrap_or(0))
+                    .then(y.total_size().cmp(&x.total_size()))
+            }),
+            AppSort::Name => view.sort_by(|&a, &b| {
+                apps[a].name.to_lowercase().cmp(&apps[b].name.to_lowercase())
+            }),
+        }
+        self.app_view = view;
+        self.app_cursor = self.app_cursor.min(self.app_view.len().saturating_sub(1));
+    }
+
+    pub fn app_at_cursor(&self) -> Option<&InstalledApp> {
+        self.app_view.get(self.app_cursor).map(|&i| &self.apps[i])
+    }
+
+    pub fn marked_apps(&self) -> Vec<&InstalledApp> {
+        self.apps
+            .iter()
+            .filter(|a| self.app_marked.contains(&a.id))
+            .collect()
+    }
+
+    /// Bundle + leftover bytes of every app marked for deep uninstall.
+    pub fn marked_apps_total(&self) -> u64 {
+        self.marked_apps().iter().map(|a| a.total_size()).sum()
+    }
+
+    pub fn app_marked_needs_root(&self) -> bool {
+        !crate::targets::is_root() && self.marked_apps().iter().any(|a| a.needs_root)
+    }
+
+    fn handle_app_key(&mut self, code: KeyCode) {
+        if self.cleanup_running {
+            self.set_status(StatusKind::Busy, "Uninstall in progress — see Log tab.");
+            return;
+        }
+        let last = self.app_view.len().saturating_sub(1);
+        match code {
+            KeyCode::Down | KeyCode::Char('j') if self.app_cursor < last => {
+                self.app_cursor += 1;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.app_cursor = self.app_cursor.saturating_sub(1);
+            }
+            KeyCode::Home | KeyCode::Char('g') => self.app_cursor = 0,
+            KeyCode::End | KeyCode::Char('G') => self.app_cursor = last,
+            KeyCode::PageDown => self.app_cursor = (self.app_cursor + 20).min(last),
+            KeyCode::PageUp => self.app_cursor = self.app_cursor.saturating_sub(20),
+            KeyCode::Char(' ') => self.toggle_mark_app(),
+            KeyCode::Char('s') => {
+                self.app_sort = self.app_sort.next();
+                self.app_cursor = 0;
+                self.recompute_app_view();
+                self.set_status(StatusKind::Info, format!("Sorted by {}.", self.app_sort.label()));
+            }
+            KeyCode::Char('o') => {
+                if let Some(path) = self.app_at_cursor().and_then(|a| a.path.parent()) {
+                    let path = path.to_path_buf();
+                    match crate::platform::open_in_file_manager(&path) {
+                        Ok(_) => self.set_status(
+                            StatusKind::Info,
+                            format!("Opening {} in file manager…", path.display()),
+                        ),
+                        Err(e) => self.set_status(
+                            StatusKind::Error,
+                            format!("Couldn't open file manager: {e}"),
+                        ),
+                    }
+                }
+            }
+            KeyCode::Char('/') => {
+                self.app_filter_input = true;
+                self.set_status(
+                    StatusKind::Info,
+                    "Filter: type to narrow, Enter keeps it, Esc clears it.",
+                );
+            }
+            KeyCode::Esc if !self.app_filter.is_empty() => {
+                self.app_filter.clear();
+                self.recompute_app_view();
+                self.set_status(StatusKind::Info, "Filter cleared.");
+            }
+            KeyCode::Char('r') if !self.app_loading => {
+                self.app_marked.clear();
+                self.apps.clear();
+                self.app_view.clear();
+                self.start_app_load();
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_app_filter_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Enter => {
+                self.app_filter_input = false;
+                self.set_status(StatusKind::Info, format!("{} apps match.", self.app_view.len()));
+            }
+            KeyCode::Esc => {
+                self.app_filter_input = false;
+                self.app_filter.clear();
+                self.recompute_app_view();
+                self.set_status(StatusKind::Info, "Filter cleared.");
+            }
+            KeyCode::Backspace => {
+                self.app_filter.pop();
+                self.recompute_app_view();
+            }
+            KeyCode::Char(c) => {
+                self.app_filter.push(c);
+                self.app_cursor = 0;
+                self.recompute_app_view();
+            }
+            _ => {}
+        }
+    }
+
+    /// Toggle the deep-uninstall mark on the app under the cursor.
+    fn toggle_mark_app(&mut self) {
+        let Some(a) = self.app_at_cursor() else {
+            return;
+        };
+        if let Some(why) = a.protected {
+            self.set_status(
+                StatusKind::Warn,
+                format!("▲ {} is {why} — Silt won't remove it.", a.name),
+            );
+            return;
+        }
+        let (id, name, size, n) = (a.id.clone(), a.name.clone(), a.total_size(), a.removable_leftovers().count());
+        if self.app_marked.remove(&id) {
+            self.set_status(StatusKind::Info, format!("Unmarked {name}"));
+        } else {
+            self.app_marked.insert(id);
+            self.set_status(
+                StatusKind::Info,
+                format!(
+                    "Marked {name} for deep uninstall ({}, app + {n} leftover item(s))",
+                    crate::ui::human(size)
+                ),
+            );
+        }
+    }
+
     fn handle_confirm_key(&mut self, code: KeyCode) {
         match code {
             KeyCode::Char('y') | KeyCode::Char('Y') => {
@@ -1220,6 +1533,28 @@ impl App {
                 ));
             }
         }
+        let apps = self.marked_apps();
+        if !apps.is_empty() {
+            lines.push(format!("Apps to deep-uninstall ({}):", apps.len()));
+            for a in apps {
+                lines.push(format!(
+                    "  {} — app {} + {} leftover item(s) {}",
+                    a.name,
+                    crate::ui::human(a.app_size),
+                    a.removable_leftovers().count(),
+                    crate::ui::human(a.leftover_size())
+                ));
+                lines.push(format!("    {}", a.path.display()));
+                for l in &a.leftovers {
+                    match l.blocked {
+                        None => lines.push(format!("    {}", l.path.display())),
+                        Some(why) => {
+                            lines.push(format!("    (skipped, {why}) {}", l.path.display()))
+                        }
+                    }
+                }
+            }
+        }
         lines.push(format!(
             "Estimated reclaim: {}",
             crate::ui::human(self.selection_total())
@@ -1266,8 +1601,11 @@ impl App {
         if self.pkg_marked_needs_root() {
             reasons.push("uninstalling packages".into());
         }
+        if self.app_marked_needs_root() {
+            reasons.push("removing root-owned app files".into());
+        }
 
-        ratatui::restore();
+        crate::restore_terminal();
         println!("Silt needs sudo for: {}", reasons.join(", "));
         println!("(your password goes directly to sudo; Silt never sees it)\n");
         let authed = std::process::Command::new("sudo")
@@ -1277,7 +1615,7 @@ impl App {
             .unwrap_or(false);
 
         if !authed {
-            *terminal = ratatui::init();
+            *terminal = crate::init_terminal();
             terminal.clear()?;
             self.push_log("ERROR: sudo authentication failed; nothing was run.");
             self.set_status(StatusKind::Error, "sudo authentication failed — nothing was run.");
@@ -1296,14 +1634,14 @@ impl App {
             .unwrap_or(false);
 
         if caches {
-            *terminal = ratatui::init();
+            *terminal = crate::init_terminal();
             terminal.clear()?;
             self.execute_all(false);
         } else {
             println!("(sudo won't cache credentials here — you may be prompted per step)\n");
             let handle = self.execute_all(true);
             let _ = handle.join();
-            *terminal = ratatui::init();
+            *terminal = crate::init_terminal();
             terminal.clear()?;
         }
         Ok(())
@@ -1323,6 +1661,8 @@ impl App {
             self.selected_targets().into_iter().cloned().collect();
         let pkgs: Vec<Package> = self.marked_pkgs().into_iter().cloned().collect();
         self.pkg_marked.clear();
+        let apps: Vec<InstalledApp> = self.marked_apps().into_iter().cloned().collect();
+        self.app_marked.clear();
 
         let (tx, rx) = std::sync::mpsc::channel();
         self.cleanup_rx = Some(rx);
@@ -1350,6 +1690,10 @@ impl App {
                 if !pkgs.is_empty() {
                     let _ = tx.send(CleanupMsg::Line("-- packages --".into()));
                     uninstall_pkgs_worker(&tx, pkgs, interactive);
+                }
+                if !apps.is_empty() {
+                    let _ = tx.send(CleanupMsg::Line("-- apps --".into()));
+                    uninstall_apps_worker(&tx, apps, interactive);
                 }
                 let _ = tx.send(CleanupMsg::AllDone);
             })
@@ -1538,6 +1882,90 @@ fn uninstall_pkgs_worker(tx: &Sender<CleanupMsg>, pkgs: Vec<Package>, interactiv
             reclaimed,
             new_size: None,
         });
+    }
+}
+
+/// Deep-uninstall every marked app: quit it if running, delete the bundle,
+/// then every leftover. Leftovers are only touched once the bundle is gone,
+/// so a failed uninstall never strips a still-installed app of its data.
+fn uninstall_apps_worker(tx: &Sender<CleanupMsg>, apps: Vec<InstalledApp>, interactive: bool) {
+    let am_root = crate::targets::is_root();
+    let send = |l: String| {
+        let _ = tx.send(CleanupMsg::Line(l));
+    };
+    let remove = |p: &std::path::Path| {
+        crate::targets::remove_marked(p, am_root || !path_needs_root(p), interactive)
+    };
+    let app_roots: Vec<PathBuf> = std::iter::once(PathBuf::from("/Applications"))
+        .chain(dirs::home_dir().map(|h| h.join("Applications")))
+        .collect();
+    for app in apps {
+        send(format!(
+            ">> {} ({}, {} leftover item(s))",
+            app.name,
+            crate::ui::human(app.total_size()),
+            app.removable_leftovers().count()
+        ));
+        let done = |ok: bool, reclaimed: u64| {
+            let _ = tx.send(CleanupMsg::TargetDone {
+                id: format!("\0app:{}", app.id),
+                ok,
+                reclaimed,
+                new_size: None,
+            });
+        };
+        if app.protected.is_some() || app.path.extension().is_none_or(|e| e != "app") {
+            send(format!("   ERROR: refusing to remove {}", app.path.display()));
+            done(false, 0);
+            continue;
+        }
+        if let Some(line) = crate::platform::quit_app(&app) {
+            send(format!("   {line}"));
+        }
+        if let Err(e) = remove(&app.path) {
+            send(format!("   ERROR: {}: {e:#}", app.path.display()));
+            send("   app left in place; leftovers untouched".into());
+            done(false, 0);
+            continue;
+        }
+        send(format!("   removed {}", app.path.display()));
+        let mut reclaimed = app.app_size;
+        let mut ok = true;
+        let mut skipped = 0usize;
+        for l in &app.leftovers {
+            if let Some(why) = l.blocked {
+                send(format!("   skipped {} ({why})", l.path.display()));
+                skipped += 1;
+                continue;
+            }
+            match remove(&l.path) {
+                Ok(()) => {
+                    reclaimed += l.size;
+                    send(format!(
+                        "   removed {} ({})",
+                        l.path.display(),
+                        crate::ui::human(l.size)
+                    ));
+                }
+                Err(e) => {
+                    ok = false;
+                    send(format!("   ERROR: {}: {e:#}", l.path.display()));
+                }
+            }
+        }
+        // Vendor folders ("/Applications/Adobe Foo/") go too once empty.
+        if let Some(parent) = app.path.parent() {
+            if !app_roots.iter().any(|r| r == parent) && std::fs::remove_dir(parent).is_ok() {
+                send(format!("   removed empty folder {}", parent.display()));
+            }
+        }
+        if skipped > 0 {
+            send(format!(
+                "   {skipped} protected container(s) left — grant your terminal Full Disk Access \
+                 (System Settings › Privacy & Security), restart Silt and delete them from the Directories tab"
+            ));
+        }
+        done(ok, reclaimed);
     }
 }
 

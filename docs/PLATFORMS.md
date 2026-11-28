@@ -50,6 +50,8 @@ src/platform/
 | `known_user_caches()`      | Named subdirectories of the user cache dir                     |
 | `skip_user_cache()`        | Cache dirs the catch-all target must never touch               |
 | `leftover_dirs()`          | Per-user data to purge after uninstalling a package            |
+| `HAS_APPS` + `apps()`      | Optional: app inventory + leftovers for the Apps tab           |
+| `quit_app()`               | Optional: ask a running app to quit before deep uninstall      |
 | `default_scan_excludes()`  | Pseudo-filesystems and mount roots to skip                     |
 | `protected_paths()`        | Paths a recursive delete must refuse                           |
 | `hide_mount()`             | Mounts to hide (pseudo-fs, OS-internal volumes)                |

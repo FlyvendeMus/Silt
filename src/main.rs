@@ -1,6 +1,7 @@
 //! Silt — terminal-native storage cleaner for Linux and macOS.
 
 mod app;
+mod apps;
 mod config;
 mod packages;
 mod platform;
@@ -86,10 +87,10 @@ fn main() -> Result<()> {
     if let Some(root) = cli.root {
         config.scan.default_root = root.display().to_string();
     }
-    let terminal = &mut ratatui::init();
+    let terminal = &mut init_terminal();
     let mut app = App::new(profile, config);
     let result = app.run(terminal);
-    ratatui::restore();
+    restore_terminal();
     if result.is_ok() {
         ui::farewell::print(&app);
     }
@@ -311,4 +312,17 @@ fn headless_clean(profile: &SystemProfile, config: &Config, cli: &Cli) -> Result
     };
     save_headless_log(&log_lines);
     outcome
+}
+
+/// Enter the alternate screen and capture the mouse so wheel scrolling
+/// drives the TUI instead of the terminal's scrollback.
+pub fn init_terminal() -> ratatui::DefaultTerminal {
+    let terminal = ratatui::init();
+    let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture);
+    terminal
+}
+
+pub fn restore_terminal() {
+    let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture);
+    ratatui::restore();
 }

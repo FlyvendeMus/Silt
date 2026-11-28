@@ -1,5 +1,6 @@
 //! macOS backend: Homebrew, Xcode developer data, ~/Library caches and logs.
 
+mod apps;
 mod packages;
 mod targets;
 
@@ -7,9 +8,10 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
+use crate::apps::InstalledApp;
 use crate::config::Config;
 use crate::packages::Package;
-use crate::platform::{binary_exists, InfoRow, Platform, SystemProfile};
+use crate::platform::{binary_exists, AccessIssue, InfoRow, Platform, SystemProfile};
 use crate::targets::CleanupTarget;
 
 pub struct MacOs;
@@ -57,6 +59,29 @@ impl Platform for MacOs {
 
     fn packages(profile: &SystemProfile) -> (Vec<Package>, Vec<String>) {
         packages::list_installed(&profile.details)
+    }
+
+    const HAS_APPS: bool = true;
+
+    fn apps() -> (Vec<InstalledApp>, Vec<String>) {
+        apps::list_installed()
+    }
+
+    fn quit_app(app: &InstalledApp) -> Option<String> {
+        apps::quit_if_running(app)
+    }
+
+    fn access_issue() -> Option<AccessIssue> {
+        (!has_full_disk_access()).then(|| AccessIssue { app: terminal_app_name() })
+    }
+
+    fn open_access_settings() -> std::io::Result<()> {
+        std::process::Command::new("open")
+            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map(|_| ())
     }
 
     /// Relative to `~/Library/Caches`.
@@ -187,4 +212,42 @@ fn homebrew_prefix() -> Option<PathBuf> {
 
 fn home_join(rel: &str) -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(rel))
+}
+
+/// Probe TCC-protected locations. A permission error means Full Disk Access
+/// is off for the host terminal; missing paths prove nothing, so they're
+/// skipped. With no verdict we assume access (no false alarms).
+fn has_full_disk_access() -> bool {
+    use std::io::ErrorKind::PermissionDenied;
+    let tcc = Path::new("/Library/Application Support/com.apple.TCC/TCC.db");
+    if let Err(e) = std::fs::File::open(tcc) {
+        if e.kind() == PermissionDenied {
+            return false;
+        }
+    }
+    if let Some(safari) = home_join("Library/Safari") {
+        if let Err(e) = std::fs::read_dir(safari) {
+            if e.kind() == PermissionDenied {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Friendly name of the terminal hosting Silt, for the permission guide.
+fn terminal_app_name() -> String {
+    match std::env::var("TERM_PROGRAM").as_deref() {
+        Ok("Apple_Terminal") => "Terminal",
+        Ok("iTerm.app") => "iTerm",
+        Ok("ghostty") => "Ghostty",
+        Ok("WezTerm") => "WezTerm",
+        Ok("vscode") => "Visual Studio Code",
+        Ok("Hyper") => "Hyper",
+        Ok("WarpTerminal") => "Warp",
+        Ok("kitty") => "kitty",
+        Ok("Alacritty") => "Alacritty",
+        _ => "your terminal app",
+    }
+    .into()
 }

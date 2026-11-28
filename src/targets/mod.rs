@@ -52,6 +52,8 @@ pub enum Category {
     Marked,
     /// Packages uninstalled from the Packages tab.
     Packages,
+    /// Apps deep-uninstalled from the Apps tab (bundle + leftovers).
+    Apps,
 }
 
 impl fmt::Display for Category {
@@ -64,6 +66,7 @@ impl fmt::Display for Category {
             Category::Trash => "Trash",
             Category::Marked => "Marked folders",
             Category::Packages => "Packages",
+            Category::Apps => "Apps",
         };
         f.write_str(s)
     }

@@ -48,9 +48,21 @@ There is no dry-run mode. In the TUI, deletion happens only after an explicit
 
 Five tabs (Tab/Shift-Tab, 1-5): **Directories** (ncdu-style drill), **Targets** (curated
 targets with risk tiers), **Packages** (installed packages), **System**
-(mounts/pressure), **Log** (action log).
+(mounts/pressure), **Log** (action log). On macOS a sixth tab, **Apps**, sits
+after Packages (so keys run 1-6).
 
-Mark items with `Space` in Directories, Targets and Packages. Selections
+**Apps (macOS)** lists every `.app` in `/Applications` and `~/Applications`
+with its total footprint and when it was last opened. `s` cycles the sort
+between size, least used and name. Marking an app queues a deep uninstall: the
+bundle plus the files it left in `~/Library` and `/Library` (Application
+Support, Caches, Containers, Group Containers, Preferences, Saved State,
+HTTPStorages, WebKit, Logs, LaunchAgents/Daemons, PrivilegedHelperTools).
+Files are matched by bundle id, or by exact app name in folders where vendors
+use the name. The detail panel shows every path before you confirm. Running apps
+are asked to quit first. Apple apps are protected. Leftovers are only removed
+once the bundle itself is gone.
+
+Mark items with `Space` in Directories, Targets, Packages and Apps. Selections
 persist across tabs and are summarized in a box at the bottom. `Enter` (from
 any tab) opens one confirmation covering everything selected.
 

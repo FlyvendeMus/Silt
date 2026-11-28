@@ -19,6 +19,7 @@ use std::process::Command;
 
 use serde::Serialize;
 
+use crate::apps::InstalledApp;
 use crate::config::Config;
 use crate::packages::Package;
 use crate::targets::CleanupTarget;
@@ -76,6 +77,33 @@ pub trait Platform {
     /// sources that had to be skipped.
     fn packages(profile: &SystemProfile) -> (Vec<Package>, Vec<String>);
 
+    /// True when this backend can list applications for the Apps tab. The
+    /// tab is hidden everywhere else.
+    const HAS_APPS: bool = false;
+
+    /// Installed applications with their leftover files, for the Apps tab's
+    /// deep uninstall, plus warnings for anything that had to be skipped.
+    fn apps() -> (Vec<InstalledApp>, Vec<String>) {
+        (Vec::new(), Vec::new())
+    }
+
+    /// Ask a running app to quit before it is removed. Returns a log line
+    /// when it was running.
+    fn quit_app(_app: &InstalledApp) -> Option<String> {
+        None
+    }
+
+    /// A permission the OS withholds from this process that limits Silt
+    /// (macOS: Full Disk Access). None when nothing is missing.
+    fn access_issue() -> Option<AccessIssue> {
+        None
+    }
+
+    /// Open the OS settings page where `access_issue` can be fixed.
+    fn open_access_settings() -> std::io::Result<()> {
+        Ok(())
+    }
+
     /// Well-known subdirectories of the user cache dir (`dirs::cache_dir()`),
     /// as `(relative path, label)`. Each becomes its own Safe target.
     fn known_user_caches() -> &'static [(&'static str, &'static str)];
@@ -98,6 +126,12 @@ pub trait Platform {
     /// Mounts to hide from the System tab and scan exclusions (pseudo-fs,
     /// OS-internal volumes).
     fn hide_mount(mount_point: &Path, fs_type: &str) -> bool;
+}
+
+/// A missing OS permission, shown to the user as a startup popup.
+pub struct AccessIssue {
+    /// Name of the app that needs the permission (the host terminal).
+    pub app: String,
 }
 
 /// One row of the System tab.
@@ -159,6 +193,26 @@ pub fn targets(profile: &SystemProfile, config: &Config) -> Vec<CleanupTarget> {
 
 pub fn packages(profile: &SystemProfile) -> (Vec<Package>, Vec<String>) {
     Current::packages(profile)
+}
+
+pub fn has_apps() -> bool {
+    Current::HAS_APPS
+}
+
+pub fn apps() -> (Vec<InstalledApp>, Vec<String>) {
+    Current::apps()
+}
+
+pub fn quit_app(app: &InstalledApp) -> Option<String> {
+    Current::quit_app(app)
+}
+
+pub fn access_issue() -> Option<AccessIssue> {
+    Current::access_issue()
+}
+
+pub fn open_access_settings() -> std::io::Result<()> {
+    Current::open_access_settings()
 }
 
 pub fn known_user_caches() -> &'static [(&'static str, &'static str)] {

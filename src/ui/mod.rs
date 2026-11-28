@@ -1,5 +1,7 @@
-//! TUI rendering. Tab layout: Directories / Targets / Packages / System / Log.
+//! TUI rendering. Tab layout: Directories / Targets / Packages / [Apps] /
+//! System / Log (Apps only where the platform supports it).
 
+mod apps_tab;
 mod cache_tab;
 pub mod farewell;
 mod log_tab;
@@ -87,7 +89,7 @@ pub fn render(frame: &mut Frame, app: &App) {
     // Once anything is selected in any tab, a summary box takes the bottom
     // row. Tabs with an explanation box ("What this does") move it to the
     // bottom right so both sit side by side.
-    let has_detail = matches!(app.tab, Tab::Targets | Tab::Packages);
+    let has_detail = matches!(app.tab, Tab::Targets | Tab::Packages | Tab::Apps);
     let (main, summary_area, detail_slot) = if app.has_selection() {
         let [main, bottom] =
             Layout::vertical([Constraint::Min(0), Constraint::Length(SUMMARY_HEIGHT)]).areas(body);
@@ -107,6 +109,7 @@ pub fn render(frame: &mut Frame, app: &App) {
         Tab::Directories => overview::render(frame, app, main),
         Tab::Targets => cache_tab::render(frame, app, main, detail_slot),
         Tab::Packages => packages_tab::render(frame, app, main, detail_slot),
+        Tab::Apps => apps_tab::render(frame, app, main, detail_slot),
         Tab::SysInfo => sysinfo_tab::render(frame, app, main),
         Tab::Log => log_tab::render(frame, app, main),
     }
@@ -122,6 +125,9 @@ pub fn render(frame: &mut Frame, app: &App) {
     }
     if app.show_help {
         render_help_overlay(frame, app);
+    }
+    if let Some(issue) = &app.access_issue {
+        render_access_overlay(frame, app, issue);
     }
 }
 
@@ -169,11 +175,13 @@ fn render_selection_summary(frame: &mut Frame, app: &App, area: Rect) {
     let target_names: Vec<String> =
         app.selected_targets().iter().map(|x| x.label.clone()).collect();
     let pkg_names: Vec<String> = app.marked_pkgs().iter().map(|p| p.name.clone()).collect();
+    let app_names: Vec<String> = app.marked_apps().iter().map(|a| a.name.clone()).collect();
 
     let rows = [
         ("Directories", dir_names, app.marked_total()),
         ("Targets", target_names, app.selected_targets_total()),
         ("Packages", pkg_names, app.marked_pkgs_total()),
+        ("Apps", app_names, app.marked_apps_total()),
     ];
     let mut lines: Vec<Line> = Vec::new();
     for (label, names, bytes) in rows {
@@ -246,7 +254,7 @@ fn render_tabs(frame: &mut Frame, app: &App, area: Rect) {
     spans.extend(marching_ramp(app));
     spans.push(Span::raw("  "));
 
-    for (i, tab) in Tab::ALL.iter().enumerate() {
+    for (i, tab) in Tab::all().iter().enumerate() {
         let label = format!(" {} {} ", i + 1, tab.title());
         if *tab == app.tab {
             spans.push(Span::styled(
@@ -306,6 +314,9 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect) {
 
 /// Every key that does something in the current context, in display order.
 fn key_pairs(app: &App) -> Vec<(&'static str, &'static str)> {
+    if app.access_issue.is_some() {
+        return vec![("o", "open Full Disk Access settings"), ("⏎", "got it, continue")];
+    }
     if app.confirm_pending {
         return vec![("y", "clean everything listed"), ("n/Esc", "cancel")];
     }
@@ -313,6 +324,9 @@ fn key_pairs(app: &App) -> Vec<(&'static str, &'static str)> {
         return vec![("any key", "close help")];
     }
     if app.tab == Tab::Packages && app.pkg_filter_input {
+        return vec![("type", "filter"), ("⌫", "delete char"), ("⏎", "keep filter"), ("Esc", "clear")];
+    }
+    if app.tab == Tab::Apps && app.app_filter_input {
         return vec![("type", "filter"), ("⌫", "delete char"), ("⏎", "keep filter"), ("Esc", "clear")];
     }
     let mut pairs: Vec<(&'static str, &'static str)> = match app.tab {
@@ -346,17 +360,36 @@ fn key_pairs(app: &App) -> Vec<(&'static str, &'static str)> {
             v.push(("r", "reload"));
             v
         }
+        Tab::Apps => {
+            let mut v = vec![
+                ("j/k", "move"),
+                ("g/G", "top/bottom"),
+                ("Space", "mark"),
+                ("s", "sort size/least used/name"),
+                ("/", "filter"),
+            ];
+            if !app.app_filter.is_empty() {
+                v.push(("Esc", "clear filter"));
+            }
+            v.extend([("o", "reveal"), ("r", "reload")]);
+            v
+        }
         Tab::Log => vec![("j/k", "scroll"), ("g/G", "top/bottom")],
         Tab::SysInfo => vec![],
     };
     pairs.extend([
         ("⏎", "clean selected"),
-        ("Tab/1-5", "switch tab"),
+        (tab_keys_label(), "switch tab"),
         ("t/T", "theme"),
         ("?", "help"),
         ("q", "quit"),
     ]);
     pairs
+}
+
+/// "Tab/1-5" or "Tab/1-6", depending on whether the Apps tab exists here.
+fn tab_keys_label() -> &'static str {
+    if Tab::all().len() == 6 { "Tab/1-6" } else { "Tab/1-5" }
 }
 
 /// Key guide laid out into as many rows as `width` needs, with the version
@@ -436,6 +469,7 @@ fn render_confirm_overlay(frame: &mut Frame, app: &App) {
     let t = &app.theme;
     let targets = app.selected_targets();
     let pkgs = app.marked_pkgs();
+    let apps = app.marked_apps();
     let has_caution = targets.iter().any(|x| x.risk == RiskTier::Caution);
     let purges_data = pkgs.iter().any(|p| !p.leftover_dirs().is_empty());
 
@@ -523,6 +557,33 @@ fn render_confirm_overlay(frame: &mut Frame, app: &App) {
         lines.push(Line::default());
     }
 
+    if !apps.is_empty() {
+        lines.push(section("Apps to deep-uninstall", apps.len(), app.marked_apps_total()));
+        for a in apps.iter().take(SHOWN) {
+            lines.push(Line::from(vec![
+                Span::styled("  ✓ ", Style::default().fg(t.danger).add_modifier(Modifier::BOLD)),
+                Span::styled(a.name.clone(), Style::default().fg(t.text).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    if a.removable_leftovers().next().is_none() {
+                        format!("  {} · no leftovers found", human(a.app_size))
+                    } else {
+                        format!(
+                            "  {} + {} leftover item(s) {}",
+                            human(a.app_size),
+                            a.removable_leftovers().count(),
+                            human(a.leftover_size())
+                        )
+                    },
+                    Style::default().fg(t.muted),
+                ),
+            ]));
+        }
+        if apps.len() > SHOWN {
+            lines.push(more(apps.len()));
+        }
+        lines.push(Line::default());
+    }
+
     lines.push(Line::from(vec![
         Span::raw("  "),
         Span::styled("Estimated reclaim: ", Style::default().fg(t.muted)),
@@ -540,6 +601,19 @@ fn render_confirm_overlay(frame: &mut Frame, app: &App) {
     if purges_data {
         lines.push(Line::from(Span::styled(
             "  ▲ Leftover config/data folders of removed packages are purged.",
+            Style::default().fg(t.warn),
+        )));
+    }
+    let blocked: usize = apps.iter().map(|a| a.blocked_leftovers().count()).sum();
+    if blocked > 0 {
+        lines.push(Line::from(Span::styled(
+            format!("  ⊘ {blocked} protected container(s) skipped — needs Full Disk Access."),
+            Style::default().fg(t.muted),
+        )));
+    }
+    if apps.iter().any(|a| a.removable_leftovers().next().is_some()) {
+        lines.push(Line::from(Span::styled(
+            "  ▲ Deep uninstall also deletes each app's data, settings and caches.",
             Style::default().fg(t.warn),
         )));
     }
@@ -597,11 +671,11 @@ fn render_help_overlay(frame: &mut Frame, app: &App) {
             Style::default().fg(t.dir).add_modifier(Modifier::BOLD),
         ))
     };
-    let lines = vec![
+    let mut lines = vec![
         Line::default(),
         section("Everywhere"),
-        key("Tab / 1-5", "switch tabs (Shift-Tab goes back)"),
-        key("Space", "mark / unmark (Directories, Targets, Packages)"),
+        key(if Tab::all().len() == 6 { "Tab / 1-6" } else { "Tab / 1-5" }, "switch tabs (Shift-Tab goes back)"),
+        key("Space", "mark / unmark in any list tab"),
         key("⏎", "review & clean everything marked, all tabs"),
         key("?", "this help"),
         key("q / Ctrl-c", "quit"),
@@ -625,6 +699,18 @@ fn render_help_overlay(frame: &mut Frame, app: &App) {
         key("/ · Esc", "filter by name · clear filter"),
         key("r", "reload package list"),
         Line::default(),
+    ];
+    if Tab::all().contains(&Tab::Apps) {
+        lines.extend([
+            section("Apps (deep uninstall: app + its leftover files)"),
+            key("s", "cycle sort (size / least used / name)"),
+            key("/ · Esc", "filter by name · clear filter"),
+            key("o", "reveal in Finder"),
+            key("r", "reload app list"),
+            Line::default(),
+        ]);
+    }
+    lines.extend([
         section("Log"),
         key("j k / g G", "scroll / jump to top, bottom"),
         Line::default(),
@@ -635,7 +721,7 @@ fn render_help_overlay(frame: &mut Frame, app: &App) {
             "  Any key closes this.",
             Style::default().fg(t.muted),
         )),
-    ];
+    ]);
     let area = centered(frame.area(), 64, lines.len() as u16 + 2);
     frame.render_widget(Clear, area);
     let block = Block::default()
@@ -646,6 +732,69 @@ fn render_help_overlay(frame: &mut Frame, app: &App) {
         .title(Span::styled(
             " Keys ",
             Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+        ));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+/// Startup popup shown when the OS withholds Full Disk Access.
+fn render_access_overlay(frame: &mut Frame, app: &App, issue: &crate::platform::AccessIssue) {
+    let t = &app.theme;
+    let body = |s: String| Line::from(Span::styled(s, Style::default().fg(t.text)));
+    let bullet = |s: &str| {
+        Line::from(vec![
+            Span::styled("   • ", Style::default().fg(t.muted)),
+            Span::styled(s.to_string(), Style::default().fg(t.text)),
+        ])
+    };
+    let step = |n: u8, s: String| {
+        Line::from(vec![
+            Span::styled(format!("   {n}. "), Style::default().fg(t.accent).add_modifier(Modifier::BOLD)),
+            Span::styled(s, Style::default().fg(t.text)),
+        ])
+    };
+    let button = |k: &str, label: &str| {
+        vec![
+            Span::styled(
+                format!(" {k} "),
+                Style::default().fg(t.accent).add_modifier(Modifier::BOLD | Modifier::REVERSED),
+            ),
+            Span::styled(format!(" {label}"), Style::default().fg(t.text).add_modifier(Modifier::BOLD)),
+        ]
+    };
+    let mut buttons = vec![Span::raw("   ")];
+    buttons.extend(button("o", "Open settings"));
+    buttons.push(Span::raw("      "));
+    buttons.extend(button("⏎", "Got it"));
+
+    let lines = vec![
+        Line::default(),
+        body(format!(" {} has no Full Disk Access, so macOS hides", issue.app)),
+        body(" protected folders from Silt. This limits it:".into()),
+        Line::default(),
+        bullet("Sizes of Mail, Messages, Safari and Photos data are missed"),
+        bullet("Directory scans skip protected folders (undercounted)"),
+        bullet("Some caches and logs can't be measured or cleaned"),
+        bullet("Cleanups may fail with \"Operation not permitted\""),
+        Line::default(),
+        Line::from(Span::styled(" To enable it:", Style::default().fg(t.dir).add_modifier(Modifier::BOLD))),
+        step(1, "Press o to open System Settings → Full Disk Access".into()),
+        step(2, format!("Switch on {} (use + to add it if missing)", issue.app)),
+        step(3, "Quit the terminal completely (⌘Q) and reopen it".into()),
+        step(4, "Start Silt again".into()),
+        Line::default(),
+        Line::from(buttons),
+        Line::default(),
+    ];
+    let area = centered(frame.area(), 66, lines.len() as u16 + 2);
+    frame.render_widget(Clear, area);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .style(overlay_style(t))
+        .border_style(Style::default().fg(t.warn))
+        .title(Span::styled(
+            " ⚠ Limited access — Full Disk Access is off ",
+            Style::default().fg(t.warn).add_modifier(Modifier::BOLD),
         ));
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }

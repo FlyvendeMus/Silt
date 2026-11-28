@@ -156,10 +156,29 @@ fn logs_and_trash(home: &Path) -> Vec<CleanupTarget> {
             description: "Delete app logs and diagnostic reports in ~/Library/Logs".into(),
         });
     }
-    // Reading ~/.Trash needs Full Disk Access for the terminal; without it
-    // the listing fails and the target simply doesn't appear.
+    // Reading ~/.Trash needs Full Disk Access for the terminal. Without it we
+    // can't size or list the contents, so fall back to asking Finder to empty
+    // the Trash (Finder has the access; macOS may prompt for Automation once).
     let trash = home.join(".Trash");
-    if dir_has_entries(&trash) {
+    if trash.is_dir() && std::fs::read_dir(&trash).is_err() {
+        targets.push(CleanupTarget {
+            id: "trash".into(),
+            label: "Trash (size unknown: no Full Disk Access)".into(),
+            category: Category::Trash,
+            risk: RiskTier::Moderate,
+            paths: vec![],
+            size_bytes: None,
+            action: CleanupAction::RunCommand {
+                cmd: "osascript".into(),
+                args: vec![
+                    "-e".into(),
+                    "tell application \"Finder\" to empty trash".into(),
+                ],
+                needs_root: false,
+            },
+            description: "Empty the Trash via Finder (grant your terminal Full Disk Access to see its size)".into(),
+        });
+    } else if dir_has_entries(&trash) {
         targets.push(CleanupTarget {
             id: "trash".into(),
             label: "Trash".into(),
