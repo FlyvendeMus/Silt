@@ -3,7 +3,16 @@
   sift · settle · clean
 ```
 
-Terminal-native Linux storage inspector & cleaner. Interactive TUI with ncdu-style drill-down, risk-tiered cleanup targets, package size visualizer and distro-aware cache purging — all in a single ~2MB static Rust binary.
+**Tired of bulky storage cleaners that need subscriptions and are slow to use? Look no further! Silt is here.**
+
+Silt is a free, open-source storage cleaner that lives in your terminal. It's a single ~2MB static binary written in Rust. It has no dependencies, no accounts and no subscriptions. It starts instantly, scans fast, and shows you what's eating your disk in a clear and understandable way. You mark what you want gone, from directories, curated cleanup targets or installed packages, and clear it all with one confirmation.
+
+**Why Silt is different**
+
+- **Fast and tiny.** One Rust binary, instant startup, no daemon, no GUI toolkit.
+- **Safe by design.** A fixed target registry is the only source of deletable paths, risk tiers separate Safe from Caution, and Silt never runs as root.
+- **Distro-aware.** Purges package manager caches (pacman, apt, etc.), Flatpak, containers, logs and user caches the right way.
+- **Yours to keep.** With an MIT license you can modify, share, tweak and contribute to making the best storage cleaner there is.
 
 ## Install
 
@@ -41,7 +50,7 @@ Five tabs (Tab/Shift-Tab, 1-5): **Directories** (ncdu-style drill), **Targets** 
 targets with risk tiers), **Packages** (installed packages), **System**
 (mounts/pressure), **Log** (action log).
 
-Mark items with `Space` in Directories, Targets and Packages — selections
+Mark items with `Space` in Directories, Targets and Packages. Selections
 persist across tabs and are summarized in a box at the bottom. `Enter` (from
 any tab) opens one confirmation covering everything selected.
 
@@ -60,6 +69,7 @@ src/
 ```
 
 The target registry is the only source of deletable paths. Never runs as root.
+
 ## License
 
 [MIT](LICENSE)
