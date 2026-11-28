@@ -6,6 +6,7 @@ mod config;
 mod packages;
 mod platform;
 mod scanner;
+mod selection;
 mod targets;
 mod ui;
 
@@ -314,8 +315,9 @@ fn headless_clean(profile: &SystemProfile, config: &Config, cli: &Cli) -> Result
     outcome
 }
 
-/// Enter the alternate screen and capture the mouse so wheel scrolling
-/// drives the TUI instead of the terminal's scrollback.
+/// Enter the alternate screen with mouse capture on so the wheel scrolls the
+/// TUI. Dragging inside the app selects and copies text, standing in for the
+/// terminal's own selection, which capture would otherwise block.
 pub fn init_terminal() -> ratatui::DefaultTerminal {
     let terminal = ratatui::init();
     let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture);

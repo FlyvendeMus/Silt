@@ -151,9 +151,16 @@ impl CleanupTarget {
         }
         match &self.action {
             CleanupAction::RunCommand { needs_root, .. } => *needs_root,
-            CleanupAction::DeletePaths(paths) | CleanupAction::DeletePathContents(paths) => {
-                paths.iter().any(|p| path_needs_root(p))
-            }
+            CleanupAction::DeletePaths(paths) => paths.iter().any(|p| path_needs_root(p)),
+            // Emptying a directory unlinks its children, so a user-owned
+            // directory (e.g. ~/.Trash) can still hold root-owned entries
+            // (an app uninstalled with sudo and trashed afterwards).
+            CleanupAction::DeletePathContents(paths) => paths.iter().any(|p| {
+                path_needs_root(p)
+                    || std::fs::read_dir(p)
+                        .map(|rd| rd.flatten().any(|e| path_needs_root(&e.path())))
+                        .unwrap_or(false)
+            }),
         }
     }
 

@@ -6,7 +6,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
 use ratatui::DefaultTerminal;
 
 use crate::apps::{AppSort, InstalledApp};
@@ -215,6 +215,9 @@ pub struct App {
     pub status: String,
     pub status_kind: StatusKind,
     should_quit: bool,
+    /// Active drag/finished text selection: (anchor, cursor) as (col, row).
+    selection: Option<crate::selection::Sel>,
+    dragging: bool,
 }
 
 impl App {
@@ -275,6 +278,8 @@ impl App {
             status: String::new(),
             status_kind: StatusKind::Info,
             should_quit: false,
+            selection: None,
+            dragging: false,
         };
         app.start_target_sizing();
         let root = app.config.default_root();
@@ -293,27 +298,54 @@ impl App {
             }
 
             if last_render.elapsed() >= TICK {
-                terminal.draw(|frame| ui::render(frame, &self))?;
+                self.draw(terminal, false)?;
                 last_render = Instant::now();
             }
 
             if event::poll(TICK)? {
-                let input = match event::read()? {
+                match event::read()? {
                     Event::Key(key) if key.kind == KeyEventKind::Press => {
-                        Some((key.code, key.modifiers))
+                        self.selection = None;
+                        self.dragging = false;
+                        self.handle_key(key.code, key.modifiers);
+                        self.draw(terminal, false)?;
+                        last_render = Instant::now();
                     }
-                    Event::Mouse(m) => match m.kind {
-                        MouseEventKind::ScrollUp => Some((KeyCode::Up, KeyModifiers::NONE)),
-                        MouseEventKind::ScrollDown => Some((KeyCode::Down, KeyModifiers::NONE)),
-                        _ => None,
-                    },
-                    _ => None,
-                };
-                if let Some((code, mods)) = input {
-                    self.handle_key(code, mods);
-                    // Redraw immediately after input for responsiveness.
-                    terminal.draw(|frame| ui::render(frame, &self))?;
-                    last_render = Instant::now();
+                    Event::Mouse(m) => {
+                        let pos = (m.column, m.row);
+                        let mut copy = false;
+                        match m.kind {
+                            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                                self.selection = None;
+                                let code = if m.kind == MouseEventKind::ScrollUp {
+                                    KeyCode::Up
+                                } else {
+                                    KeyCode::Down
+                                };
+                                self.handle_key(code, KeyModifiers::NONE);
+                            }
+                            MouseEventKind::Down(MouseButton::Left) => {
+                                self.selection = Some((pos, pos));
+                                self.dragging = true;
+                            }
+                            MouseEventKind::Drag(MouseButton::Left) if self.dragging => {
+                                if let Some((anchor, _)) = self.selection {
+                                    self.selection = Some((anchor, pos));
+                                }
+                            }
+                            MouseEventKind::Up(MouseButton::Left) if self.dragging => {
+                                self.dragging = false;
+                                match self.selection {
+                                    Some((a, b)) if a != b => copy = true,
+                                    _ => self.selection = None,
+                                }
+                            }
+                            _ => continue,
+                        }
+                        self.draw(terminal, copy)?;
+                        last_render = Instant::now();
+                    }
+                    _ => {}
                 }
             }
 
@@ -325,6 +357,28 @@ impl App {
                 return Ok(());
             }
         }
+    }
+
+    /// Render a frame, overlay the selection highlight, and optionally copy
+    /// the selected text to the clipboard.
+    fn draw(&mut self, terminal: &mut DefaultTerminal, copy: bool) -> Result<()> {
+        let sel = self.selection;
+        let mut text = None;
+        terminal.draw(|frame| {
+            ui::render(frame, &*self);
+            if let Some(sel) = sel {
+                if copy {
+                    text = Some(crate::selection::extract(frame.buffer_mut(), sel));
+                }
+                crate::selection::highlight(frame.buffer_mut(), sel);
+            }
+        })?;
+        if let Some(text) = text {
+            let n = text.chars().count();
+            crate::selection::copy(&text);
+            self.set_status(StatusKind::Info, format!("Copied {n} characters"));
+        }
+        Ok(())
     }
 
     fn set_status(&mut self, kind: StatusKind, msg: impl Into<String>) {
