@@ -31,20 +31,21 @@ pub fn detect(profile: &SystemProfile) -> Vec<CleanupTarget> {
                 paths: removable.unwrap_or_else(|| vec![cache]),
                 size_bytes: known_empty.then_some(0),
                 action: CleanupAction::RunCommand {
-                    // `pacman -Sc` leaves partial-download temp files
-                    // (`download-*`, `*.part`) behind and errors on them
-                    // ("could not open file ... Error reading fd 7"); sweep
-                    // them explicitly so the cache is actually emptied.
-                    // The sweep runs after pacman but must not decide the exit
-                    // status — otherwise a genuine pacman failure is reported
-                    // as success, and a stray rm error as a pacman failure.
+                    // Interrupted downloads leave temp *directories*
+                    // (`download-XXXXXX`, owned by the alpm sandbox user) and
+                    // `*.part` files behind. `pacman -Sc` tries to open each
+                    // one as a package and errors ("could not open file ...
+                    // Error reading fd 8"), so sweep them *before* pacman runs,
+                    // with `-r` since they're directories. Skip the sweep while
+                    // the db lock is held so an in-flight download survives.
+                    // The sweep must not decide the exit status — pacman's does.
                     cmd: "sh".into(),
                     args: vec![
                         "-c".into(),
-                        "rc=0; pacman -Sc --noconfirm || rc=$?; \
-                         rm -f /var/cache/pacman/pkg/download-* \
+                        "[ -e /var/lib/pacman/db.lck ] || \
+                         rm -rf /var/cache/pacman/pkg/download-* \
                          /var/cache/pacman/pkg/*.part 2>/dev/null; \
-                         exit $rc"
+                         pacman -Sc --noconfirm"
                             .into(),
                     ],
                     needs_root: true,
@@ -193,13 +194,17 @@ fn pacman_removable_cache(dir: &Path) -> Option<Vec<PathBuf>> {
 
     let mut removable = Vec::new();
     for entry in std::fs::read_dir(dir).ok()?.flatten() {
-        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
-            continue;
-        }
+        let Ok(ft) = entry.file_type() else { continue };
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with("download-") || name.ends_with(".part") {
+        // Leftover download temp dirs/files are swept by the cleanup command.
+        if (ft.is_file() || ft.is_dir())
+            && (name.starts_with("download-") || name.ends_with(".part"))
+        {
             removable.push(entry.path());
+            continue;
+        }
+        if !ft.is_file() {
             continue;
         }
         // Anything that isn't a package archive (db locks, stray files) is
