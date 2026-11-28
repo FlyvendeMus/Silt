@@ -722,6 +722,7 @@ dependencies = [
  "crossterm",
  "dirs",
  "humansize",
+ "libc",
  "ratatui",
  "serde",
  "serde_json",

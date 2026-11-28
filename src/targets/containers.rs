@@ -1,6 +1,6 @@
 //! Docker/Podman dangling images, stopped containers, unused volumes.
 
-use crate::distro::{run_capture, SystemProfile};
+use crate::platform::{run_capture, SystemProfile};
 
 use super::{Category, CleanupAction, CleanupTarget, RiskTier};
 

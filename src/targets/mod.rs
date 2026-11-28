@@ -3,9 +3,6 @@
 //! outside this registry is ever deleted.
 
 pub mod containers;
-pub mod flatpak;
-pub mod package_cache;
-pub mod system_logs;
 pub mod user_cache;
 
 use std::fmt;
@@ -18,7 +15,7 @@ use anyhow::{bail, Context, Result};
 use serde::Serialize;
 
 use crate::config::Config;
-use crate::distro::SystemProfile;
+use crate::platform::SystemProfile;
 use crate::scanner::walker::path_size;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -364,16 +361,8 @@ fn guard_recursive_delete(path: &Path) -> Result<()> {
     if resolved.components().count() <= 1 {
         bail!("refusing to recursively delete {}", resolved.display());
     }
-    if let Some(home) = dirs::home_dir() {
-        if resolved == home {
-            bail!("refusing to recursively delete the home directory");
-        }
-    }
-    const FORBIDDEN: &[&str] = &[
-        "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64", "/opt", "/proc", "/root",
-        "/run", "/sbin", "/srv", "/sys", "/usr", "/var",
-    ];
-    if FORBIDDEN.iter().any(|f| resolved == Path::new(f)) {
+    // System directories and the home directory, per platform.
+    if crate::platform::protected_paths().contains(&resolved) {
         bail!("refusing to recursively delete {}", resolved.display());
     }
     Ok(())
@@ -458,28 +447,7 @@ fn sudo_empty_dir(dir: &Path, interactive_sudo: bool) -> Result<()> {
     bail!("{}", describe_command_failure("sudo", &output, interactive_sudo));
 }
 
-/// Real UID of the current process, read from `/proc/self/status`.
-fn own_uid() -> u32 {
-    std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find(|l| l.starts_with("Uid:"))
-                .and_then(|l| l.split_whitespace().nth(1))
-                .and_then(|u| u.parse().ok())
-        })
-        .unwrap_or(0)
-}
-
-/// True when a path is owned by another user, so removing it needs root.
-/// (Callers already guard on `is_root()`; a missing path needs no sudo.)
-pub fn path_needs_root(p: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    match std::fs::symlink_metadata(p) {
-        Ok(m) => m.uid() != own_uid(),
-        Err(_) => false,
-    }
-}
+pub use crate::platform::{is_root, path_needs_root};
 
 /// Refreshes the sudo timestamp in the background so a long cleanup can't
 /// outlive the credentials it was authorized with. Stops on drop.
@@ -521,27 +489,13 @@ impl Drop for SudoKeepalive {
     }
 }
 
-pub fn is_root() -> bool {
-    // Avoid a libc dependency for one call.
-    std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find(|l| l.starts_with("Uid:"))
-                .and_then(|l| l.split_whitespace().nth(1).map(|u| u == "0"))
-        })
-        .unwrap_or(false)
-}
-
-/// Build the full target registry for this system. Sizing is done lazily by
-/// the caller (it can be slow) — providers set `size_bytes` only when cheap.
+/// Build the full target registry for this system: the platform's own
+/// targets first, then the ones every platform shares. Sizing is done lazily
+/// by the caller (it can be slow) — providers set `size_bytes` only when cheap.
 pub fn build_registry(profile: &SystemProfile, config: &Config) -> Vec<CleanupTarget> {
-    let mut targets = Vec::new();
-    targets.extend(package_cache::detect(profile));
-    targets.extend(system_logs::detect(profile, config));
+    let mut targets = crate::platform::targets(profile, config);
     targets.extend(user_cache::detect());
     targets.extend(containers::detect(profile));
-    targets.extend(flatpak::detect(profile));
     targets
 }
 
@@ -681,11 +635,16 @@ mod tests {
 
     #[test]
     fn refuses_to_recursively_delete_critical_paths() {
-        for p in ["/", "/usr", "/home", "/var", "/etc"] {
+        for p in ["/", "/usr", "/var", "/etc"] {
             assert!(
                 guard_recursive_delete(Path::new(p)).is_err(),
                 "{p} must be refused"
             );
+        }
+        for p in crate::platform::protected_paths() {
+            if p.exists() {
+                assert!(guard_recursive_delete(&p).is_err(), "{} must be refused", p.display());
+            }
         }
         if let Some(home) = dirs::home_dir() {
             assert!(guard_recursive_delete(&home).is_err());

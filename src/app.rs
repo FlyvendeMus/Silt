@@ -10,7 +10,7 @@ use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::DefaultTerminal;
 
 use crate::config::Config;
-use crate::distro::SystemProfile;
+use crate::platform::SystemProfile;
 use crate::packages::{list_installed, Package, PkgSort};
 use crate::scanner::mounts::{list_mounts, MountInfo};
 use crate::scanner::{start_scan, ScanEntry, ScanEvent, ScanHandle};
@@ -809,19 +809,14 @@ impl App {
                 .map(|p| p.to_path_buf())
                 .unwrap_or_else(|| entry.path.clone())
         };
-        match std::process::Command::new("xdg-open")
-            .arg(&target)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        {
+        match crate::platform::open_in_file_manager(&target) {
             Ok(_) => self.set_status(
                 StatusKind::Info,
                 format!("Opening {} in file manager…", target.display()),
             ),
             Err(e) => self.set_status(
                 StatusKind::Error,
-                format!("Couldn't open file manager (xdg-open): {e}"),
+                format!("Couldn't open file manager: {e}"),
             ),
         }
     }
@@ -1461,7 +1456,7 @@ fn delete_marked_worker(tx: &Sender<CleanupMsg>, marks: Vec<Mark>, interactive: 
 }
 
 /// Uninstall every marked package. After a successful uninstall of a system
-/// package, exact-name leftovers under ~/.cache, ~/.config and ~/.local/share
+/// package, exact-name per-user leftovers (`platform::leftover_dirs`)
 /// are purged too.
 fn uninstall_pkgs_worker(tx: &Sender<CleanupMsg>, pkgs: Vec<Package>, interactive: bool) {
     let am_root = crate::targets::is_root();
@@ -1515,7 +1510,7 @@ fn uninstall_pkgs_worker(tx: &Sender<CleanupMsg>, pkgs: Vec<Package>, interactiv
         };
         let mut reclaimed = if ok { pkg.size } else { 0 };
         if ok {
-            // Purge leftover per-user data (system packages only;
+            // Purge leftover per-user data (only for sources that opt in;
             // flatpak/snap purge their own via their uninstall flags).
             for dir in pkg.leftover_dirs() {
                 let bytes = crate::scanner::walker::path_size(&dir);

@@ -8,7 +8,7 @@ use ratatui::widgets::{List, ListItem, Paragraph, Wrap};
 use ratatui::Frame;
 
 use crate::app::App;
-use crate::packages::{Package, PkgSource};
+use crate::packages::{Package, PkgSource, SourceTone};
 
 use super::{human, spinner, titled_block, usage_bar};
 
@@ -33,10 +33,10 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect, detail_slot: Option<Rect
 
 fn source_color(app: &App, source: PkgSource) -> ratatui::style::Color {
     let t = &app.theme;
-    match source {
-        PkgSource::System(_) => t.accent_dim,
-        PkgSource::Flatpak => t.dir,
-        PkgSource::Snap => t.warn,
+    match source.tone {
+        SourceTone::System => t.accent_dim,
+        SourceTone::App => t.dir,
+        SourceTone::Other => t.warn,
     }
 }
 

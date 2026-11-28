@@ -1,0 +1,190 @@
+//! macOS backend: Homebrew, Xcode developer data, ~/Library caches and logs.
+
+mod packages;
+mod targets;
+
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+
+use crate::config::Config;
+use crate::packages::Package;
+use crate::platform::{binary_exists, InfoRow, Platform, SystemProfile};
+use crate::targets::CleanupTarget;
+
+pub struct MacOs;
+
+impl Platform for MacOs {
+    const NAME: &'static str = "macos";
+    const OPEN_COMMAND: &'static str = "open";
+
+    type Details = MacDetails;
+
+    fn detect() -> MacDetails {
+        let brew = homebrew_prefix();
+        MacDetails {
+            has_homebrew: brew.is_some(),
+            homebrew_prefix: brew,
+            has_xcode: Path::new("/Applications/Xcode.app").is_dir()
+                || home_join("Library/Developer/Xcode").is_some_and(|p| p.is_dir()),
+            has_macports: binary_exists("port"),
+        }
+    }
+
+    fn info_rows(d: &MacDetails) -> Vec<InfoRow> {
+        vec![
+            InfoRow::Text(
+                "Package manager",
+                if d.has_homebrew { "homebrew" } else { "none" }.into(),
+            ),
+            InfoRow::Text(
+                "Homebrew prefix",
+                d.homebrew_prefix
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "—".into()),
+            ),
+            InfoRow::Gap,
+            InfoRow::Flag("Homebrew", d.has_homebrew),
+            InfoRow::Flag("Xcode", d.has_xcode),
+            InfoRow::Flag("MacPorts", d.has_macports),
+        ]
+    }
+
+    fn targets(profile: &SystemProfile, _config: &Config) -> Vec<CleanupTarget> {
+        targets::detect(&profile.details)
+    }
+
+    fn packages(profile: &SystemProfile) -> (Vec<Package>, Vec<String>) {
+        packages::list_installed(&profile.details)
+    }
+
+    /// Relative to `~/Library/Caches`.
+    fn known_user_caches() -> &'static [(&'static str, &'static str)] {
+        &[
+            ("Google/Chrome", "Chrome cache"),
+            ("Firefox", "Firefox cache"),
+            ("BraveSoftware", "Brave cache"),
+            ("Microsoft Edge", "Edge cache"),
+            ("pip", "pip cache"),
+            ("Yarn", "Yarn cache"),
+            ("go-build", "Go build cache"),
+            ("CocoaPods", "CocoaPods cache"),
+            ("JetBrains", "JetBrains IDE cache"),
+            ("ms-playwright", "Playwright browsers"),
+            ("node-gyp", "node-gyp headers"),
+        ]
+    }
+
+    fn skip_user_cache(name: &str) -> bool {
+        // Apple's own caches are OS-managed and frequently SIP/TCC-protected.
+        // Most are `com.apple.*`; these system daemons use bare names.
+        const APPLE: &[&str] = &[
+            "AudioUnitCache", "CloudKit", "FamilyCircle", "familycircled", "GameKit",
+            "GeoServices", "Maps", "PassKit", "SiriTTS", "askpermissiond", "ssu",
+            "TemporaryItems",
+        ];
+        // Homebrew's has a dedicated `brew cleanup` target.
+        name.starts_with("com.apple.") || name == "Homebrew" || APPLE.contains(&name)
+    }
+
+    fn leftover_dirs(home: &Path, name: &str) -> Vec<PathBuf> {
+        // Conservative: CLI tools from Homebrew mostly follow XDG-ish paths;
+        // Application Support is left alone (too easy to hit an unrelated app).
+        vec![
+            home.join("Library/Caches").join(name),
+            home.join("Library/Logs").join(name),
+            home.join(".cache").join(name),
+        ]
+    }
+
+    fn default_scan_excludes() -> Vec<PathBuf> {
+        // /System/Volumes holds the Data volume that /Users etc. are firmlinked
+        // into — walking both double-counts everything. /Volumes is external
+        // and network disks (the /mnt analogue).
+        [
+            "/dev",
+            "/Volumes",
+            "/System/Volumes",
+            "/private/var/vm",
+            "/Network",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect()
+    }
+
+    fn protected_paths(home: Option<&Path>) -> Vec<PathBuf> {
+        let mut paths: Vec<PathBuf> = [
+            "/Applications",
+            "/Library",
+            "/System",
+            "/Users",
+            "/Volumes",
+            "/bin",
+            "/cores",
+            "/dev",
+            "/etc",
+            "/opt",
+            "/opt/homebrew",
+            "/private",
+            "/private/etc",
+            "/private/tmp",
+            "/private/var",
+            "/sbin",
+            "/tmp",
+            "/usr",
+            "/usr/local",
+            "/var",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+        if let Some(home) = home {
+            paths.push(home.to_path_buf());
+            paths.push(home.join("Library"));
+        }
+        paths
+    }
+
+    fn hide_mount(mount_point: &Path, fs_type: &str) -> bool {
+        if matches!(fs_type, "devfs" | "autofs" | "nullfs") {
+            return true;
+        }
+        // APFS system-container helper volumes. The Data volume stays: it's
+        // where user data actually lives.
+        const INTERNAL: &[&str] = &["VM", "Preboot", "Update", "xarts", "iSCPreboot", "Hardware"];
+        mount_point
+            .strip_prefix("/System/Volumes")
+            .ok()
+            .and_then(|rest| rest.to_str())
+            .is_some_and(|rest| INTERNAL.contains(&rest))
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MacDetails {
+    pub has_homebrew: bool,
+    pub homebrew_prefix: Option<PathBuf>,
+    pub has_xcode: bool,
+    pub has_macports: bool,
+}
+
+/// Homebrew's prefix without running `brew` (it's a Ruby program and takes
+/// ~0.5 s to answer `brew --prefix`).
+fn homebrew_prefix() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("HOMEBREW_PREFIX") {
+        let p = PathBuf::from(p);
+        if p.join("bin/brew").is_file() {
+            return Some(p);
+        }
+    }
+    ["/opt/homebrew", "/usr/local"]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|p| p.join("bin/brew").is_file())
+}
+
+fn home_join(rel: &str) -> Option<PathBuf> {
+    dirs::home_dir().map(|h| h.join(rel))
+}

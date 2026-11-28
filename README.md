@@ -11,18 +11,18 @@ Silt is a free, open-source storage cleaner that lives in your terminal. It's a 
 
 - **Fast and tiny.** One Rust binary, instant startup, no daemon, no GUI toolkit.
 - **Safe by design.** A fixed target registry is the only source of deletable paths, risk tiers separate Safe from Caution, and Silt never runs as root.
-- **Distro-aware.** Purges package manager caches (pacman, apt, etc.), Flatpak, containers, logs and user caches the right way.
+- **Platform-aware.** On Linux it purges pacman/apt/dnf/zypper caches, the systemd journal and Flatpak; on macOS it handles Homebrew, Xcode DerivedData, simulators and `~/Library` caches. Containers and user caches the right way on both.
 - **Yours to keep.** With an MIT license you can modify, share, tweak and contribute to making the best storage cleaner there is.
 
 ## Install
 
-One command, any Linux distro (x86_64 or aarch64), no dependencies:
+One command on Linux (any distro) or macOS, x86_64 or ARM, no dependencies:
 
 ```bash
 curl -fsSL https://github.com/Rainhexer/Silt/releases/latest/download/install.sh | sh
 ```
 
-Downloads a ~2MB static binary to `/usr/local/bin` (or `~/.local/bin` if not writable) and makes `silt` available in your terminal.
+Detects your OS and CPU, downloads the ~2MB binary built for exactly that platform to `/usr/local/bin` (or `~/.local/bin` if not writable), and makes `silt` available in your terminal.
 
 Re-run the same command to update to the latest release.
 
@@ -64,9 +64,19 @@ src/
   main.rs       CLI
   app.rs        state + event loop
   scanner/      walker + mounts
-  targets/      fixed registry (sole deletion authority)
+  targets/      fixed registry (sole deletion authority) + shared targets
+  packages/     installed-package model
   ui/           ratatui rendering
+  platform/     the only OS-specific code
+    mod.rs        `Platform` trait + shared system profile
+    unix.rs       helpers for every Unix-like OS
+    linux/        pacman/apt/dnf/zypper, journald, Flatpak, Snap
+    macos/        Homebrew, Xcode, ~/Library
 ```
+
+Everything outside `platform/` is platform-agnostic, so a fix there lands on
+every OS. Each release binary compiles in exactly one backend. Adding an OS is
+described in [docs/PLATFORMS.md](docs/PLATFORMS.md).
 
 The target registry is the only source of deletable paths. Never runs as root.
 

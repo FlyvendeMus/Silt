@@ -1,10 +1,10 @@
 //! Unused Flatpak runtimes.
 
-use crate::distro::{run_capture, SystemProfile};
+use super::LinuxDetails;
+use crate::platform::run_capture;
+use crate::targets::{Category, CleanupAction, CleanupTarget, RiskTier};
 
-use super::{Category, CleanupAction, CleanupTarget, RiskTier};
-
-pub fn detect(profile: &SystemProfile) -> Vec<CleanupTarget> {
+pub fn detect(profile: &LinuxDetails) -> Vec<CleanupTarget> {
     if !profile.has_flatpak {
         return Vec::new();
     }

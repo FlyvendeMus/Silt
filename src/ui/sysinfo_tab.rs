@@ -1,4 +1,4 @@
-//! System tab: distro / kernel / package manager / subsystems.
+//! System tab: OS / kernel / package manager / subsystems.
 
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -7,6 +7,7 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use crate::app::App;
+use crate::platform::InfoRow;
 
 use super::titled_block;
 
@@ -32,33 +33,35 @@ pub fn render(frame: &mut Frame, app: &App, area: Rect) {
     };
     let text = |s: String| Span::styled(s, Style::default().fg(t.text));
 
-    let lines = vec![
+    let mut lines = vec![
         row("Hostname", text(p.hostname.clone())),
-        row("Distro", text(format!("{} (id: {})", p.distro_name, p.distro_id))),
+        row("OS", text(format!("{} (id: {})", p.os_name, p.os_id))),
         row(
             "Version",
-            text(p.distro_version.clone().unwrap_or_else(|| "rolling".into())),
+            text(p.os_version.clone().unwrap_or_else(|| "rolling".into())),
         ),
         row("Kernel", text(p.kernel.clone())),
-        row("Package manager", text(p.package_manager.to_string())),
-        row("Init system", text(p.init_system.to_string())),
-        row(
-            "Desktop",
-            text(p.desktop_env.clone().unwrap_or_else(|| "none (headless?)".into())),
-        ),
+        row("Architecture", text(p.arch.clone())),
+    ];
+    // Platform-specific rows (package manager, app stores, dev tooling).
+    for info in crate::platform::info_rows(p) {
+        lines.push(match info {
+            InfoRow::Text(key, value) => row(key, text(value)),
+            InfoRow::Flag(key, on) => row(key, yes_no(on)),
+            InfoRow::Gap => Line::default(),
+        });
+    }
+    lines.extend([
         Line::default(),
-        row("Flatpak", yes_no(p.has_flatpak)),
-        row("Snap", yes_no(p.has_snap)),
         row("Docker", yes_no(p.has_docker)),
         row("Podman", yes_no(p.has_podman)),
-        row("Nix", yes_no(p.has_nix)),
         Line::default(),
         row("Running as root", yes_no(crate::targets::is_root())),
         Line::from(Span::styled(
-            "Root-needing targets (package cache, journal) prompt for sudo per run.",
+            "Targets that need root prompt for sudo per run.",
             Style::default().fg(t.muted),
         )),
-    ];
+    ]);
 
     frame.render_widget(
         Paragraph::new(lines).block(titled_block(t, "System profile")),

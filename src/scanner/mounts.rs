@@ -49,6 +49,10 @@ pub fn classify_fs(fs_type: &str) -> MountKind {
         fs.as_str(),
         "nfs" | "nfs4" | "cifs" | "smbfs" | "smb3" | "afpfs" | "ncpfs" | "9p" | "afs"
             | "glusterfs" | "cephfs" | "ceph" | "lustre" | "ocfs2" | "gfs2" | "davfs"
+            | "webdav"
+            // macFUSE / FUSE-T report one fs type for every backend (sshfs,
+            // rclone, …); treat them all as remote so they're never walked.
+            | "macfuse" | "osxfuse" | "fuse-t"
     ) || fs.starts_with("fuse.sshfs")
         || fs == "sshfs"
         || fs.starts_with("fuse.davfs")
@@ -102,7 +106,7 @@ pub fn list_mounts() -> Vec<MountInfo> {
         .filter_map(|disk| {
             let fs_type = disk.file_system().to_string_lossy().into_owned();
             // sysinfo already filters most pseudo-fs, but be defensive.
-            if matches!(fs_type.as_str(), "tmpfs" | "devtmpfs" | "overlay" | "squashfs") {
+            if crate::platform::hide_mount(disk.mount_point(), &fs_type) {
                 return None;
             }
             let total = disk.total_space();
