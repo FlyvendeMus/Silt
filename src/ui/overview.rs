@@ -1,4 +1,4 @@
-//! Overview tab: mounts summary + ncdu-style drill-down of disk usage.
+//! Directories tab: mounts summary + ncdu-style drill-down of disk usage.
 
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -12,56 +12,14 @@ use super::{human, spinner, titled_block, usage_bar};
 
 pub fn render(frame: &mut Frame, app: &App, area: Rect) {
     let mounts_height = (app.mounts.len() as u16 + 2).min(8);
-    // A marked-folders panel only appears once something is marked.
-    let marks_height = if app.marked.is_empty() {
-        0
-    } else {
-        (app.marked.len() as u16 + 2).min(9)
-    };
-    let [mounts_area, scan_area, marks_area] = Layout::vertical([
+    let [mounts_area, scan_area] = Layout::vertical([
         Constraint::Length(mounts_height),
         Constraint::Min(0),
-        Constraint::Length(marks_height),
     ])
     .areas(area);
 
     render_mounts(frame, app, mounts_area);
     render_scan(frame, app, scan_area);
-    if !app.marked.is_empty() {
-        render_marked(frame, app, marks_area);
-    }
-}
-
-/// Panel listing every marked path with its size, plus a running total.
-fn render_marked(frame: &mut Frame, app: &App, area: Rect) {
-    let t = &app.theme;
-    let visible = (area.height as usize).saturating_sub(2);
-    let items: Vec<ListItem> = app
-        .marked
-        .iter()
-        .take(visible)
-        .map(|m| {
-            ListItem::new(Line::from(vec![
-                Span::styled("  ✓ ", Style::default().fg(t.accent).add_modifier(Modifier::BOLD)),
-                Span::styled(
-                    format!("{:>10}  ", human(m.size)),
-                    Style::default().fg(t.text),
-                ),
-                Span::styled(m.path.display().to_string(), Style::default().fg(t.muted)),
-            ]))
-        })
-        .collect();
-    let title = format!(
-        "Marked to delete — {} · {}  (d wipes)",
-        app.marked.len(),
-        human(app.marked_total()),
-    );
-    frame.render_widget(
-        List::new(items).block(
-            titled_block(t, &title).border_style(Style::default().fg(t.danger)),
-        ),
-        area,
-    );
 }
 
 fn render_mounts(frame: &mut Frame, app: &App, area: Rect) {
@@ -222,7 +180,7 @@ fn render_scan(frame: &mut Frame, app: &App, area: Rect) {
             let (name_txt, affordance) = if entry.remote {
                 (format!(" {name}/ "), "☁")
             } else if entry.is_dir {
-                (format!(" {name}/ "), "⏎")
+                (format!(" {name}/ "), "→")
             } else {
                 (format!(" {name} "), " ")
             };

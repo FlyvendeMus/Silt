@@ -22,20 +22,20 @@ const TICK: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
-    Overview,
-    Cache,
+    Directories,
+    Targets,
     Packages,
     SysInfo,
     Log,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 5] = [Tab::Overview, Tab::Cache, Tab::Packages, Tab::SysInfo, Tab::Log];
+    pub const ALL: [Tab; 5] = [Tab::Directories, Tab::Targets, Tab::Packages, Tab::SysInfo, Tab::Log];
 
     pub fn title(self) -> &'static str {
         match self {
-            Tab::Overview => "Overview",
-            Tab::Cache => "Clean",
+            Tab::Directories => "Directories",
+            Tab::Targets => "Targets",
             Tab::Packages => "Packages",
             Tab::SysInfo => "System",
             Tab::Log => "Log",
@@ -44,19 +44,19 @@ impl Tab {
 
     fn next(self) -> Tab {
         match self {
-            Tab::Overview => Tab::Cache,
-            Tab::Cache => Tab::Packages,
+            Tab::Directories => Tab::Targets,
+            Tab::Targets => Tab::Packages,
             Tab::Packages => Tab::SysInfo,
             Tab::SysInfo => Tab::Log,
-            Tab::Log => Tab::Overview,
+            Tab::Log => Tab::Directories,
         }
     }
 
     fn prev(self) -> Tab {
         match self {
-            Tab::Overview => Tab::Log,
-            Tab::Cache => Tab::Overview,
-            Tab::Packages => Tab::Cache,
+            Tab::Directories => Tab::Log,
+            Tab::Targets => Tab::Directories,
+            Tab::Packages => Tab::Targets,
             Tab::SysInfo => Tab::Packages,
             Tab::Log => Tab::SysInfo,
         }
@@ -91,12 +91,13 @@ pub struct ScanLevel {
     pub complete: bool,
 }
 
-/// A folder or file the user flagged in the Overview for bulk deletion.
+/// A folder or file the user flagged in the Directories tab for bulk deletion.
 /// Marks persist across drill-down levels until deleted or unmarked.
 #[derive(Debug, Clone)]
 pub struct Mark {
     pub path: PathBuf,
     pub size: u64,
+    pub is_dir: bool,
 }
 
 /// (target id, computed size). Id "\0done" marks end of sizing.
@@ -137,7 +138,8 @@ pub struct App {
     pub target_cursor: usize,
     sizing_rx: Option<Receiver<(String, u64)>>,
 
-    // Plan / confirm / execution.
+    // Plan / confirm / execution. One confirm dialog covers every selection
+    // across all tabs (marked directories, targets, packages).
     pub confirm_pending: bool,
     pending_root_auth: bool,
 
@@ -153,16 +155,12 @@ pub struct App {
     pub pkg_filter_input: bool,
     /// Package ids marked for uninstall.
     pub pkg_marked: HashSet<String>,
-    pub pkg_confirm: bool,
     pub pkg_loading: bool,
     pkg_rx: Option<Receiver<(Vec<Package>, Vec<String>)>>,
-    pending_pkg_auth: bool,
 
-    // Overview mark-and-delete: arbitrary paths flagged for bulk deletion,
-    // separate from the curated Cache-tab targets.
+    // Directories mark-and-delete: arbitrary paths flagged for bulk deletion,
+    // separate from the curated Targets-tab targets.
     pub marked: Vec<Mark>,
-    pub overview_confirm: bool,
-    pending_marked_auth: bool,
     pub log: Vec<String>,
     pub log_scroll: usize,
     /// Wall-clock timestamp captured at session start, used for the log file
@@ -197,7 +195,7 @@ impl App {
             config,
             theme,
             theme_idx,
-            tab: Tab::Overview,
+            tab: Tab::Directories,
             mounts,
             started: Instant::now(),
             session_label: session_timestamp(),
@@ -219,13 +217,9 @@ impl App {
             pkg_filter: String::new(),
             pkg_filter_input: false,
             pkg_marked: HashSet::new(),
-            pkg_confirm: false,
             pkg_loading: false,
             pkg_rx: None,
-            pending_pkg_auth: false,
             marked: Vec::new(),
-            overview_confirm: false,
-            pending_marked_auth: false,
             log: vec!["Silt started — nothing gets deleted without your say-so.".into()],
             log_scroll: 0,
             cleanup_rx: None,
@@ -253,16 +247,6 @@ impl App {
             if self.pending_root_auth {
                 self.pending_root_auth = false;
                 self.sudo_gate_and_execute(terminal)?;
-            }
-
-            if self.pending_marked_auth {
-                self.pending_marked_auth = false;
-                self.sudo_gate_and_delete_marked(terminal)?;
-            }
-
-            if self.pending_pkg_auth {
-                self.pending_pkg_auth = false;
-                self.sudo_gate_and_uninstall_pkgs(terminal)?;
             }
 
             if last_render.elapsed() >= TICK {
@@ -514,7 +498,7 @@ impl App {
                         }
                     }
                 } else if let Some(display) = id.strip_prefix("\0mark:") {
-                    // Overview mark-and-delete: a hand-picked path, not a
+                    // Directories mark-and-delete: a hand-picked path, not a
                     // registry target, so there's no CleanupTarget to look up —
                     // file it under its own category instead.
                     if reclaimed > 0 {
@@ -542,7 +526,7 @@ impl App {
                 self.cleanup_running = false;
                 self.cleanup_rx = None;
                 // Deletions changed on-disk sizes; drop cached scans so the
-                // Overview re-walks fresh, and prune any now-gone entries from
+                // Directories tab re-walks fresh, and prune any now-gone entries from
                 // the level on screen so marked deletions vanish immediately.
                 self.scan_cache.clear();
                 if let Some(level) = self.scan_stack.last_mut() {
@@ -613,18 +597,6 @@ impl App {
             return;
         }
 
-        // The Overview delete-marked overlay likewise owns the keyboard.
-        if self.overview_confirm {
-            self.handle_overview_confirm_key(code);
-            return;
-        }
-
-        // The Packages uninstall overlay likewise owns the keyboard.
-        if self.pkg_confirm {
-            self.handle_pkg_confirm_key(code);
-            return;
-        }
-
         if self.show_help {
             self.show_help = false;
             return;
@@ -653,19 +625,22 @@ impl App {
                 self.switch_tab(self.tab.prev());
                 return;
             }
-            KeyCode::Char('1') => { self.switch_tab(Tab::Overview); return; }
-            KeyCode::Char('2') => { self.switch_tab(Tab::Cache); return; }
+            KeyCode::Char('1') => { self.switch_tab(Tab::Directories); return; }
+            KeyCode::Char('2') => { self.switch_tab(Tab::Targets); return; }
             KeyCode::Char('3') => { self.switch_tab(Tab::Packages); return; }
             KeyCode::Char('4') => { self.switch_tab(Tab::SysInfo); return; }
             KeyCode::Char('5') => { self.switch_tab(Tab::Log); return; }
             KeyCode::Char('t') => { self.cycle_theme(1); return; }
             KeyCode::Char('T') => { self.cycle_theme(-1); return; }
+            // Global clean: one confirm dialog for everything marked in
+            // every tab.
+            KeyCode::Enter => { self.request_clean(); return; }
             _ => {}
         }
 
         match self.tab {
-            Tab::Overview => self.handle_overview_key(code),
-            Tab::Cache => self.handle_cache_key(code),
+            Tab::Directories => self.handle_overview_key(code),
+            Tab::Targets => self.handle_cache_key(code),
             Tab::Packages => self.handle_pkg_key(code),
             Tab::Log => self.handle_log_key(code),
             Tab::SysInfo => {}
@@ -710,18 +685,6 @@ impl App {
                 self.toggle_mark_current();
                 return;
             }
-            KeyCode::Char('d') => {
-                if self.marked.is_empty() {
-                    self.set_status(StatusKind::Warn, "No folders marked. Space marks one.");
-                } else {
-                    self.overview_confirm = true;
-                    self.set_status(
-                        StatusKind::Warn,
-                        "Confirm delete: y wipes marked folders, n/Esc cancels.",
-                    );
-                }
-                return;
-            }
             KeyCode::Char('o') => {
                 self.reveal_current();
                 return;
@@ -746,7 +709,7 @@ impl App {
             KeyCode::End | KeyCode::Char('G') => {
                 level.cursor = level.entries.len().saturating_sub(1);
             }
-            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
+            KeyCode::Right | KeyCode::Char('l') => {
                 // Drilling is allowed mid-scan, ncdu-style: the running scan
                 // is cancelled (the level keeps its partial results) and the
                 // chosen directory is scanned instead.
@@ -795,7 +758,7 @@ impl App {
         }
     }
 
-    /// Toggle the mark on the entry under the Overview cursor.
+    /// Toggle the mark on the entry under the Directories tab cursor.
     fn toggle_mark_current(&mut self) {
         let Some(entry) = self
             .scan_stack
@@ -822,6 +785,7 @@ impl App {
             self.marked.push(Mark {
                 path: entry.path,
                 size: entry.size,
+                is_dir: entry.is_dir,
             });
         }
     }
@@ -862,31 +826,60 @@ impl App {
         }
     }
 
-    fn handle_overview_confirm_key(&mut self, code: KeyCode) {
-        match code {
-            KeyCode::Char('y') | KeyCode::Char('Y') => {
-                self.overview_confirm = false;
-                if self.marked_needs_root() {
-                    // Same rule as target cleanup: sudo prompts outside raw mode.
-                    self.pending_marked_auth = true;
-                } else {
-                    self.delete_marked(false);
-                }
-            }
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                self.overview_confirm = false;
-                self.set_status(StatusKind::Info, "Cancelled — marked folders untouched.");
-            }
-            _ => {}
-        }
-    }
-
-    /// Total size of everything currently marked.
+    /// Total size of every marked directory/file.
     pub fn marked_total(&self) -> u64 {
         self.marked.iter().map(|m| m.size).sum()
     }
 
-    /// True when a path with this exact location is marked.
+    /// Estimated size of the selected cleanup targets (unsized ones count 0).
+    pub fn selected_targets_total(&self) -> u64 {
+        self.selected_targets().iter().filter_map(|t| t.size_bytes).sum()
+    }
+
+    /// Total size of the packages marked for uninstall.
+    pub fn marked_pkgs_total(&self) -> u64 {
+        self.marked_pkgs().iter().map(|p| p.size).sum()
+    }
+
+    /// True when anything is selected for deletion in any tab.
+    pub fn has_selection(&self) -> bool {
+        !self.marked.is_empty() || !self.selected.is_empty() || !self.pkg_marked.is_empty()
+    }
+
+    /// Number of selected items across all tabs.
+    pub fn selection_count(&self) -> usize {
+        self.marked.len() + self.selected.len() + self.pkg_marked.len()
+    }
+
+    /// Estimated bytes freed if everything selected is cleaned.
+    pub fn selection_total(&self) -> u64 {
+        self.marked_total() + self.selected_targets_total() + self.marked_pkgs_total()
+    }
+
+    /// True when cleaning the current selection needs sudo somewhere.
+    pub fn selection_needs_root(&self) -> bool {
+        self.marked_needs_root()
+            || self.selected_targets().iter().any(|t| t.needs_sudo())
+            || self.pkg_marked_needs_root()
+    }
+
+    /// Global clean key: open the confirm dialog covering every selection.
+    fn request_clean(&mut self) {
+        if self.cleanup_running {
+            self.set_status(StatusKind::Busy, "Cleanup in progress — see Log tab.");
+            return;
+        }
+        if !self.has_selection() {
+            self.set_status(
+                StatusKind::Warn,
+                "Nothing selected. Space marks items in Directories, Targets or Packages.",
+            );
+            return;
+        }
+        self.show_cleanup_plan();
+        self.confirm_pending = true;
+    }
+
     /// True while any background job is running: a scan, target sizing, package
     /// inventory, or a cleanup/uninstall. Drives the header ramp animation.
     pub fn is_working(&self) -> bool {
@@ -943,18 +936,7 @@ impl App {
             }
             KeyCode::Char('A') => {
                 self.selected.clear();
-                self.set_status(StatusKind::Info, "Selection cleared.");
-            }
-            KeyCode::Enter => {
-                if self.selected.is_empty() {
-                    self.set_status(
-                        StatusKind::Warn,
-                        "Nothing picked. Space marks a target; 'a' grabs all Safe.",
-                    );
-                    return;
-                }
-                self.show_cleanup_plan();
-                self.confirm_pending = true;
+                self.set_status(StatusKind::Info, "Target selection cleared.");
             }
             _ => {}
         }
@@ -1108,17 +1090,6 @@ impl App {
                     self.start_pkg_load();
                 }
             }
-            KeyCode::Char('d') | KeyCode::Enter => {
-                if self.pkg_marked.is_empty() {
-                    self.set_status(StatusKind::Warn, "No packages marked. Space marks one.");
-                } else {
-                    self.pkg_confirm = true;
-                    self.set_status(
-                        StatusKind::Warn,
-                        "Confirm uninstall: y removes marked packages, n/Esc cancels.",
-                    );
-                }
-            }
             _ => {}
         }
     }
@@ -1182,202 +1153,16 @@ impl App {
         }
     }
 
-    fn handle_pkg_confirm_key(&mut self, code: KeyCode) {
-        match code {
-            KeyCode::Char('y') | KeyCode::Char('Y') => {
-                self.pkg_confirm = false;
-                if self.pkg_marked_needs_root() {
-                    // Same rule as everywhere: sudo prompts outside raw mode.
-                    self.pending_pkg_auth = true;
-                } else {
-                    self.uninstall_marked_pkgs(false);
-                }
-            }
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                self.pkg_confirm = false;
-                self.set_status(StatusKind::Info, "Cancelled — nothing uninstalled.");
-            }
-            _ => {}
-        }
-    }
-
-    /// Suspend the TUI for a `sudo -v` prompt, then run the uninstalls.
-    /// Mirrors `sudo_gate_and_execute`.
-    fn sudo_gate_and_uninstall_pkgs(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
-        let cached = std::process::Command::new("sudo")
-            .args(["-n", "-v"])
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-        if cached {
-            self.uninstall_marked_pkgs(false);
-            return Ok(());
-        }
-
-        ratatui::restore();
-        println!("Silt needs sudo to uninstall the marked packages.");
-        println!("(your password goes directly to sudo; Silt never sees it)\n");
-        let authed = std::process::Command::new("sudo")
-            .arg("-v")
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-
-        if !authed {
-            *terminal = ratatui::init();
-            terminal.clear()?;
-            self.push_log("ERROR: sudo authentication failed; nothing was uninstalled.");
-            self.set_status(StatusKind::Error, "sudo authentication failed — nothing removed.");
-            return Ok(());
-        }
-
-        // See `sudo_gate_and_execute`: if credentials didn't cache, run inline
-        // with a live prompt rather than the non-blocking `sudo -n` path.
-        let caches = std::process::Command::new("sudo")
-            .args(["-n", "-v"])
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-
-        if caches {
-            *terminal = ratatui::init();
-            terminal.clear()?;
-            self.uninstall_marked_pkgs(false);
-        } else {
-            println!("(sudo won't cache credentials here — you may be prompted per step)\n");
-            let handle = self.uninstall_marked_pkgs(true);
-            let _ = handle.join();
-            *terminal = ratatui::init();
-            terminal.clear()?;
-        }
-        Ok(())
-    }
-
-    /// Uninstall every marked package on a worker thread, reusing the cleanup
-    /// log channel. Marks are drained up front. After a successful uninstall
-    /// of a system package, exact-name leftovers under ~/.cache, ~/.config and
-    /// ~/.local/share are purged too.
-    fn uninstall_marked_pkgs(&mut self, interactive: bool) -> std::thread::JoinHandle<()> {
-        let victims: Vec<Package> = self
-            .marked_pkgs()
-            .into_iter()
-            .cloned()
-            .collect();
-        self.pkg_marked.clear();
-        let am_root = crate::targets::is_root();
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.cleanup_rx = Some(rx);
-        self.cleanup_running = true;
-        self.reclaimed_this_run = 0;
-        self.cleanup_failures = 0;
-        self.push_log("--- uninstalling packages ---");
-        self.set_status(StatusKind::Busy, "Uninstalling packages…");
-        self.tab = Tab::Log;
-        std::thread::Builder::new()
-            .name("silt-uninstall".into())
-            .spawn(move || {
-                let _keepalive = crate::targets::SudoKeepalive::start();
-                for pkg in victims {
-                    let _ = tx.send(CleanupMsg::Line(format!(
-                        ">> {} ({}, {})",
-                        pkg.name,
-                        pkg.source,
-                        crate::ui::human(pkg.size)
-                    )));
-                    let Some((cmd, args, needs_root)) = pkg.uninstall_command() else {
-                        let _ = tx.send(CleanupMsg::Line(
-                            "   ERROR: unsupported source".into(),
-                        ));
-                        continue;
-                    };
-                    let (program, full_args) = if needs_root && !am_root {
-                        let mut a = if interactive {
-                            vec![cmd]
-                        } else {
-                            vec!["-n".to_string(), cmd]
-                        };
-                        a.extend(args);
-                        ("sudo".to_string(), a)
-                    } else {
-                        (cmd, args)
-                    };
-                    let _ = tx.send(CleanupMsg::Line(format!(
-                        "   $ {program} {}",
-                        full_args.join(" ")
-                    )));
-                    let output = std::process::Command::new(&program)
-                        .args(&full_args)
-                        .output();
-                    let ok = match output {
-                        Ok(out) => {
-                            for line in String::from_utf8_lossy(&out.stdout).lines().take(20) {
-                                let _ = tx.send(CleanupMsg::Line(format!("   {line}")));
-                            }
-                            for line in String::from_utf8_lossy(&out.stderr).lines().take(10) {
-                                let _ = tx.send(CleanupMsg::Line(format!("   ! {line}")));
-                            }
-                            if !out.status.success() {
-                                let _ = tx.send(CleanupMsg::Line(format!(
-                                    "   ERROR: {program} exited with {}",
-                                    out.status
-                                )));
-                            }
-                            out.status.success()
-                        }
-                        Err(e) => {
-                            let _ = tx.send(CleanupMsg::Line(format!(
-                                "   ERROR: running {program}: {e}"
-                            )));
-                            false
-                        }
-                    };
-                    let mut reclaimed = if ok { pkg.size } else { 0 };
-                    if ok {
-                        // Purge leftover per-user data (system packages only;
-                        // flatpak/snap purge their own via the flags above).
-                        for dir in pkg.leftover_dirs() {
-                            let bytes = crate::scanner::walker::path_size(&dir);
-                            match std::fs::remove_dir_all(&dir) {
-                                Ok(()) => {
-                                    reclaimed += bytes;
-                                    let _ = tx.send(CleanupMsg::Line(format!(
-                                        "   purged leftover data {} ({})",
-                                        dir.display(),
-                                        crate::ui::human(bytes)
-                                    )));
-                                }
-                                Err(e) => {
-                                    let _ = tx.send(CleanupMsg::Line(format!(
-                                        "   ! couldn't purge {}: {e}",
-                                        dir.display()
-                                    )));
-                                }
-                            }
-                        }
-                    }
-                    let _ = tx.send(CleanupMsg::TargetDone {
-                        id: format!("\0pkg:{}", pkg.id),
-                        ok,
-                        reclaimed,
-                        new_size: None,
-                    });
-                }
-                let _ = tx.send(CleanupMsg::AllDone);
-            })
-            .expect("failed to spawn uninstall thread")
-    }
-
     fn handle_confirm_key(&mut self, code: KeyCode) {
         match code {
             KeyCode::Char('y') | KeyCode::Char('Y') => {
                 self.confirm_pending = false;
-                let needs_sudo = self.selected_targets().iter().any(|t| t.needs_sudo());
-                if needs_sudo {
+                if self.selection_needs_root() {
                     // Sudo must prompt on a real terminal, not inside raw
                     // mode; the run loop suspends the TUI first.
                     self.pending_root_auth = true;
                 } else {
-                    self.execute_selected(false);
+                    self.execute_all(false);
                 }
             }
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
@@ -1398,24 +1183,52 @@ impl App {
             .collect()
     }
 
+    /// Write the full plan (every selection across all tabs) to the log.
     fn show_cleanup_plan(&mut self) {
         let mut lines = vec![String::new(), "=== CLEANUP PLAN ===".to_string()];
-        let mut total: u64 = 0;
         let mut has_caution = false;
-        for t in self.selected_targets() {
-            lines.push(format!(
-                "[{}] {} — {}",
-                t.risk,
-                t.label,
-                t.size_bytes.map(crate::ui::human).unwrap_or_else(|| "size unknown".into())
-            ));
-            lines.extend(t.plan_preview());
-            total += t.size_bytes.unwrap_or(0);
-            if t.risk == RiskTier::Caution {
-                has_caution = true;
+        if !self.marked.is_empty() {
+            lines.push(format!("Directories ({}):", self.marked.len()));
+            for m in &self.marked {
+                lines.push(format!(
+                    "  {} — {}",
+                    m.path.display(),
+                    crate::ui::human(m.size)
+                ));
             }
         }
-        lines.push(format!("Estimated reclaim: {}", crate::ui::human(total)));
+        let targets = self.selected_targets();
+        if !targets.is_empty() {
+            lines.push(format!("Targets ({}):", targets.len()));
+            for t in targets {
+                lines.push(format!(
+                    "  [{}] {} — {}",
+                    t.risk,
+                    t.label,
+                    t.size_bytes.map(crate::ui::human).unwrap_or_else(|| "size unknown".into())
+                ));
+                lines.extend(t.plan_preview().into_iter().map(|l| format!("  {l}")));
+                if t.risk == RiskTier::Caution {
+                    has_caution = true;
+                }
+            }
+        }
+        let pkgs = self.marked_pkgs();
+        if !pkgs.is_empty() {
+            lines.push(format!("Packages to uninstall ({}):", pkgs.len()));
+            for p in pkgs {
+                lines.push(format!(
+                    "  {} ({}, {})",
+                    p.name,
+                    p.source,
+                    crate::ui::human(p.size)
+                ));
+            }
+        }
+        lines.push(format!(
+            "Estimated reclaim: {}",
+            crate::ui::human(self.selection_total())
+        ));
         lines.push("This deletes for real — there is no undo.".into());
         if has_caution {
             lines.push(
@@ -1441,19 +1254,26 @@ impl App {
             .map(|o| o.status.success())
             .unwrap_or(false);
         if cached {
-            self.execute_selected(false);
+            self.execute_all(false);
             return Ok(());
         }
 
-        let root_labels: Vec<String> = self
-            .selected_targets()
-            .iter()
-            .filter(|t| t.needs_sudo())
-            .map(|t| t.label.clone())
-            .collect();
+        let mut reasons: Vec<String> = Vec::new();
+        if self.marked_needs_root() {
+            reasons.push("root-owned folders you marked".into());
+        }
+        reasons.extend(
+            self.selected_targets()
+                .iter()
+                .filter(|t| t.needs_sudo())
+                .map(|t| t.label.clone()),
+        );
+        if self.pkg_marked_needs_root() {
+            reasons.push("uninstalling packages".into());
+        }
 
         ratatui::restore();
-        println!("Silt needs sudo for: {}", root_labels.join(", "));
+        println!("Silt needs sudo for: {}", reasons.join(", "));
         println!("(your password goes directly to sudo; Silt never sees it)\n");
         let authed = std::process::Command::new("sudo")
             .arg("-v")
@@ -1483,10 +1303,10 @@ impl App {
         if caches {
             *terminal = ratatui::init();
             terminal.clear()?;
-            self.execute_selected(false);
+            self.execute_all(false);
         } else {
             println!("(sudo won't cache credentials here — you may be prompted per step)\n");
-            let handle = self.execute_selected(true);
+            let handle = self.execute_all(true);
             let _ = handle.join();
             *terminal = ratatui::init();
             terminal.clear()?;
@@ -1494,14 +1314,21 @@ impl App {
         Ok(())
     }
 
-    /// Spawn the cleanup worker. `interactive` picks the sudo mode: `false`
-    /// uses `sudo -n` (needs cached credentials, non-blocking — the normal
-    /// path); `true` lets sudo prompt on the terminal, for systems that refuse
-    /// to cache. The join handle lets the interactive caller block while the
-    /// TUI is suspended so the prompt is visible.
-    fn execute_selected(&mut self, interactive: bool) -> std::thread::JoinHandle<()> {
+    /// Spawn one worker that cleans everything selected across all tabs:
+    /// marked directories, then cleanup targets, then package uninstalls.
+    /// Directory and package marks are drained up front; targets leave the
+    /// selection as each one succeeds. `interactive` picks the sudo mode:
+    /// `false` uses `sudo -n` (needs cached credentials — the normal path);
+    /// `true` lets sudo prompt on the terminal, for systems that refuse to
+    /// cache. The join handle lets the interactive caller block while the TUI
+    /// is suspended so the prompt is visible.
+    fn execute_all(&mut self, interactive: bool) -> std::thread::JoinHandle<()> {
+        let marks = std::mem::take(&mut self.marked);
         let targets: Vec<CleanupTarget> =
             self.selected_targets().into_iter().cloned().collect();
+        let pkgs: Vec<Package> = self.marked_pkgs().into_iter().cloned().collect();
+        self.pkg_marked.clear();
+
         let (tx, rx) = std::sync::mpsc::channel();
         self.cleanup_rx = Some(rx);
         self.cleanup_running = true;
@@ -1517,174 +1344,205 @@ impl App {
                 // easily outlast the 15-minute default and would otherwise
                 // start failing partway through.
                 let _keepalive = crate::targets::SudoKeepalive::start();
-                let mut failures = 0usize;
-                for target in targets {
-                    let _ = tx.send(CleanupMsg::Line(format!(">> {}", target.label)));
-                    // Measure real occupancy before deleting so the reported
-                    // reclaim reflects what actually got freed, not the
-                    // pre-run estimate. Pure-command targets (no walkable
-                    // paths) fall back to the estimate.
-                    let has_paths = !target.paths.is_empty();
-                    let sized = |t: &CleanupTarget| -> u64 {
-                        t.paths
-                            .iter()
-                            .map(|p| crate::scanner::walker::path_size(p))
-                            .sum()
-                    };
-                    let before = if has_paths {
-                        sized(&target)
-                    } else {
-                        target.size_bytes.unwrap_or(0)
-                    };
-                    // The log is emitted whether or not the target failed —
-                    // the command line and its stderr are the only way to see
-                    // why something didn't get deleted.
-                    let outcome = target.execute(interactive);
-                    for l in &outcome.log {
-                        let _ = tx.send(CleanupMsg::Line(format!("   {l}")));
-                    }
-                    for e in &outcome.errors {
-                        let _ = tx.send(CleanupMsg::Line(format!("   ERROR: {e}")));
-                    }
-                    // Partial success still frees bytes, so measure regardless
-                    // of errors rather than crediting zero.
-                    let (reclaimed, new_size) = if has_paths {
-                        let after = sized(&target);
-                        (before.saturating_sub(after), Some(after))
-                    } else if outcome.ok() {
-                        (before, None)
-                    } else {
-                        (0, None)
-                    };
-                    if !outcome.ok() {
-                        failures += 1;
-                    }
-                    let _ = tx.send(CleanupMsg::TargetDone {
-                        id: target.id.clone(),
-                        ok: outcome.ok(),
-                        reclaimed,
-                        new_size,
-                    });
+                if !marks.is_empty() {
+                    let _ = tx.send(CleanupMsg::Line("-- directories --".into()));
+                    delete_marked_worker(&tx, marks, interactive);
                 }
-                if failures > 0 {
-                    let _ = tx.send(CleanupMsg::Line(format!(
-                        "--- {failures} target(s) had failures; nothing above was a preview ---"
-                    )));
+                if !targets.is_empty() {
+                    let _ = tx.send(CleanupMsg::Line("-- targets --".into()));
+                    clean_targets_worker(&tx, targets, interactive);
+                }
+                if !pkgs.is_empty() {
+                    let _ = tx.send(CleanupMsg::Line("-- packages --".into()));
+                    uninstall_pkgs_worker(&tx, pkgs, interactive);
                 }
                 let _ = tx.send(CleanupMsg::AllDone);
             })
             .expect("failed to spawn cleanup thread")
     }
+}
 
-    /// Suspend the TUI for a `sudo -v` prompt, then delete the marked folders.
-    /// Mirrors `sudo_gate_and_execute` but for arbitrary marked paths.
-    fn sudo_gate_and_delete_marked(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
-        let cached = std::process::Command::new("sudo")
-            .args(["-n", "-v"])
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-        if cached {
-            self.delete_marked(false);
-            return Ok(());
-        }
+// ---- cleanup workers (run on the cleanup thread) ----
 
-        ratatui::restore();
-        println!("Silt needs sudo to delete root-owned folders you marked.");
-        println!("(your password goes directly to sudo; Silt never sees it)\n");
-        let authed = std::process::Command::new("sudo")
-            .arg("-v")
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-
-        if !authed {
-            *terminal = ratatui::init();
-            terminal.clear()?;
-            self.push_log("ERROR: sudo authentication failed; nothing was deleted.");
-            self.set_status(StatusKind::Error, "sudo authentication failed — nothing deleted.");
-            return Ok(());
-        }
-
-        // See `sudo_gate_and_execute`: if credentials didn't cache, run inline
-        // with a live prompt rather than the non-blocking `sudo -n` path.
-        let caches = std::process::Command::new("sudo")
-            .args(["-n", "-v"])
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-
-        if caches {
-            *terminal = ratatui::init();
-            terminal.clear()?;
-            self.delete_marked(false);
+/// Run every selected registry target, measuring real reclaim per target.
+fn clean_targets_worker(tx: &Sender<CleanupMsg>, targets: Vec<CleanupTarget>, interactive: bool) {
+    let mut failures = 0usize;
+    for target in targets {
+        let _ = tx.send(CleanupMsg::Line(format!(">> {}", target.label)));
+        // Measure real occupancy before deleting so the reported reclaim
+        // reflects what actually got freed, not the pre-run estimate.
+        // Pure-command targets (no walkable paths) fall back to the estimate.
+        let has_paths = !target.paths.is_empty();
+        let sized = |t: &CleanupTarget| -> u64 {
+            t.paths
+                .iter()
+                .map(|p| crate::scanner::walker::path_size(p))
+                .sum()
+        };
+        let before = if has_paths {
+            sized(&target)
         } else {
-            println!("(sudo won't cache credentials here — you may be prompted per step)\n");
-            let handle = self.delete_marked(true);
-            let _ = handle.join();
-            *terminal = ratatui::init();
-            terminal.clear()?;
+            target.size_bytes.unwrap_or(0)
+        };
+        // The log is emitted whether or not the target failed — the command
+        // line and its stderr are the only way to see why something didn't
+        // get deleted.
+        let outcome = target.execute(interactive);
+        for l in &outcome.log {
+            let _ = tx.send(CleanupMsg::Line(format!("   {l}")));
         }
-        Ok(())
+        for e in &outcome.errors {
+            let _ = tx.send(CleanupMsg::Line(format!("   ERROR: {e}")));
+        }
+        // Partial success still frees bytes, so measure regardless of errors
+        // rather than crediting zero.
+        let (reclaimed, new_size) = if has_paths {
+            let after = sized(&target);
+            (before.saturating_sub(after), Some(after))
+        } else if outcome.ok() {
+            (before, None)
+        } else {
+            (0, None)
+        };
+        if !outcome.ok() {
+            failures += 1;
+        }
+        let _ = tx.send(CleanupMsg::TargetDone {
+            id: target.id.clone(),
+            ok: outcome.ok(),
+            reclaimed,
+            new_size,
+        });
     }
+    if failures > 0 {
+        let _ = tx.send(CleanupMsg::Line(format!(
+            "--- {failures} target(s) had failures; nothing above was a preview ---"
+        )));
+    }
+}
 
-    /// Delete every marked path on a worker thread, reusing the cleanup log
-    /// channel so results land in the Log tab. Marks are drained up front, so
-    /// finishing (or failing) leaves nothing half-flagged.
-    fn delete_marked(&mut self, interactive: bool) -> std::thread::JoinHandle<()> {
-        let marks = std::mem::take(&mut self.marked);
-        let am_root = crate::targets::is_root();
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.cleanup_rx = Some(rx);
-        self.cleanup_running = true;
-        self.reclaimed_this_run = 0;
-        self.cleanup_failures = 0;
-        self.push_log("--- deleting marked folders ---");
-        self.set_status(StatusKind::Busy, "Deleting marked folders…");
-        self.tab = Tab::Log;
-        std::thread::Builder::new()
-            .name("silt-marked".into())
-            .spawn(move || {
-                let _keepalive = crate::targets::SudoKeepalive::start();
-                for m in marks {
-                    let display = m.path.display().to_string();
-                    let _ = tx.send(CleanupMsg::Line(format!(">> {display}")));
-                    // `remove_marked` tries the direct filesystem removal and
-                    // escalates to `sudo rm -rf` when that fails and the path
-                    // is still there — root-owned files nested inside an
-                    // otherwise-ours directory would otherwise strand it.
-                    // `interactive` picks the sudo mode, mirroring the target
-                    // cleanup path: -n when credentials are cached, a live
-                    // prompt when the system won't cache.
-                    let result = crate::targets::remove_marked(
-                        &m.path,
-                        am_root || !path_needs_root(&m.path),
-                        interactive,
-                    );
-                    match result {
-                        Ok(()) => {
-                            let _ = tx.send(CleanupMsg::Line(format!("   removed {display}")));
-                            let _ = tx.send(CleanupMsg::TargetDone {
-                                id: format!("\0mark:{display}"),
-                                ok: true,
-                                reclaimed: m.size,
-                                new_size: Some(0),
-                            });
-                        }
-                        Err(e) => {
-                            let _ = tx.send(CleanupMsg::Line(format!("   ERROR: {e:#}")));
-                            let _ = tx.send(CleanupMsg::TargetDone {
-                                id: format!("\0mark:{display}"),
-                                ok: false,
-                                reclaimed: 0,
-                                new_size: None,
-                            });
-                        }
+/// Delete every hand-marked path from the Directories tab.
+fn delete_marked_worker(tx: &Sender<CleanupMsg>, marks: Vec<Mark>, interactive: bool) {
+    let am_root = crate::targets::is_root();
+    for m in marks {
+        let display = m.path.display().to_string();
+        let _ = tx.send(CleanupMsg::Line(format!(">> {display}")));
+        // `remove_marked` tries the direct filesystem removal and escalates
+        // to `sudo rm -rf` when that fails and the path is still there —
+        // root-owned files nested inside an otherwise-ours directory would
+        // otherwise strand it. `interactive` picks the sudo mode, mirroring
+        // the target cleanup path.
+        let result = crate::targets::remove_marked(
+            &m.path,
+            am_root || !path_needs_root(&m.path),
+            interactive,
+        );
+        match result {
+            Ok(()) => {
+                let _ = tx.send(CleanupMsg::Line(format!("   removed {display}")));
+                let _ = tx.send(CleanupMsg::TargetDone {
+                    id: format!("\0mark:{display}"),
+                    ok: true,
+                    reclaimed: m.size,
+                    new_size: Some(0),
+                });
+            }
+            Err(e) => {
+                let _ = tx.send(CleanupMsg::Line(format!("   ERROR: {e:#}")));
+                let _ = tx.send(CleanupMsg::TargetDone {
+                    id: format!("\0mark:{display}"),
+                    ok: false,
+                    reclaimed: 0,
+                    new_size: None,
+                });
+            }
+        }
+    }
+}
+
+/// Uninstall every marked package. After a successful uninstall of a system
+/// package, exact-name leftovers under ~/.cache, ~/.config and ~/.local/share
+/// are purged too.
+fn uninstall_pkgs_worker(tx: &Sender<CleanupMsg>, pkgs: Vec<Package>, interactive: bool) {
+    let am_root = crate::targets::is_root();
+    for pkg in pkgs {
+        let _ = tx.send(CleanupMsg::Line(format!(
+            ">> {} ({}, {})",
+            pkg.name,
+            pkg.source,
+            crate::ui::human(pkg.size)
+        )));
+        let Some((cmd, args, needs_root)) = pkg.uninstall_command() else {
+            let _ = tx.send(CleanupMsg::Line("   ERROR: unsupported source".into()));
+            continue;
+        };
+        let (program, full_args) = if needs_root && !am_root {
+            let mut a = if interactive {
+                vec![cmd]
+            } else {
+                vec!["-n".to_string(), cmd]
+            };
+            a.extend(args);
+            ("sudo".to_string(), a)
+        } else {
+            (cmd, args)
+        };
+        let _ = tx.send(CleanupMsg::Line(format!(
+            "   $ {program} {}",
+            full_args.join(" ")
+        )));
+        let output = std::process::Command::new(&program).args(&full_args).output();
+        let ok = match output {
+            Ok(out) => {
+                for line in String::from_utf8_lossy(&out.stdout).lines().take(20) {
+                    let _ = tx.send(CleanupMsg::Line(format!("   {line}")));
+                }
+                for line in String::from_utf8_lossy(&out.stderr).lines().take(10) {
+                    let _ = tx.send(CleanupMsg::Line(format!("   ! {line}")));
+                }
+                if !out.status.success() {
+                    let _ = tx.send(CleanupMsg::Line(format!(
+                        "   ERROR: {program} exited with {}",
+                        out.status
+                    )));
+                }
+                out.status.success()
+            }
+            Err(e) => {
+                let _ = tx.send(CleanupMsg::Line(format!("   ERROR: running {program}: {e}")));
+                false
+            }
+        };
+        let mut reclaimed = if ok { pkg.size } else { 0 };
+        if ok {
+            // Purge leftover per-user data (system packages only;
+            // flatpak/snap purge their own via their uninstall flags).
+            for dir in pkg.leftover_dirs() {
+                let bytes = crate::scanner::walker::path_size(&dir);
+                match std::fs::remove_dir_all(&dir) {
+                    Ok(()) => {
+                        reclaimed += bytes;
+                        let _ = tx.send(CleanupMsg::Line(format!(
+                            "   purged leftover data {} ({})",
+                            dir.display(),
+                            crate::ui::human(bytes)
+                        )));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(CleanupMsg::Line(format!(
+                            "   ! couldn't purge {}: {e}",
+                            dir.display()
+                        )));
                     }
                 }
-                let _ = tx.send(CleanupMsg::AllDone);
-            })
-            .expect("failed to spawn marked-delete thread")
+            }
+        }
+        let _ = tx.send(CleanupMsg::TargetDone {
+            id: format!("\0pkg:{}", pkg.id),
+            ok,
+            reclaimed,
+            new_size: None,
+        });
     }
 }
 

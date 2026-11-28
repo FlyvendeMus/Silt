@@ -37,8 +37,13 @@ Headless cleanup deletes immediately — it prints the plan, then executes it.
 There is no dry-run mode. In the TUI, deletion happens only after an explicit
 `y` on the confirmation.
 
-Four tabs (Tab/Shift-Tab): **Overview** (ncdu-style drill), **Clean** (curated
-targets with risk tiers), **System** (mounts/pressure), **Log** (action log).
+Five tabs (Tab/Shift-Tab, 1-5): **Directories** (ncdu-style drill), **Targets** (curated
+targets with risk tiers), **Packages** (installed packages), **System**
+(mounts/pressure), **Log** (action log).
+
+Mark items with `Space` in Directories, Targets and Packages — selections
+persist across tabs and are summarized in a box at the bottom. `Enter` (from
+any tab) opens one confirmation covering everything selected.
 
 Safe targets are bulk-selectable; Caution targets require per-item confirmation.
 Vim keys (`j/k/h/l`), 8 live-switchable themes (`t`/`T`).
