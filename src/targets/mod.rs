@@ -50,7 +50,7 @@ pub enum Category {
     UserCache,
     Containers,
     Trash,
-    /// Arbitrary folders the user hand-picked in the Overview's mark-and-
+    /// Arbitrary folders the user hand-picked in the Directories tab's mark-and-
     /// delete flow — not one of the curated registry targets.
     Marked,
     /// Packages uninstalled from the Packages tab.
@@ -323,7 +323,7 @@ fn remove_path(path: &Path, interactive_sudo: bool) -> Removal {
     }
 }
 
-/// Remove one hand-picked path (the Overview's mark-and-delete flow),
+/// Remove one hand-picked path (the Directories tab's mark-and-delete flow),
 /// escalating to sudo when the direct removal can't finish. `try_direct` is
 /// false when the path is already known to belong to another user, so the
 /// doomed filesystem call is skipped.

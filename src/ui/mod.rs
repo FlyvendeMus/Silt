@@ -1,4 +1,4 @@
-//! TUI rendering. Tab layout: Overview / Clean / System / Log.
+//! TUI rendering. Tab layout: Directories / Targets / Packages / System / Log.
 
 mod cache_tab;
 pub mod farewell;
@@ -71,36 +71,140 @@ pub fn render(frame: &mut Frame, app: &App) {
         frame.render_widget(Block::default().style(Style::default().bg(bg)), frame.area());
     }
 
-    let [header, body, status_line, keys_line] = Layout::vertical([
+    // The key guide wraps onto extra rows on narrow terminals rather than
+    // silently dropping hints off the right edge.
+    let key_rows = key_lines(app, frame.area().width);
+    let [header, body, status_line, keys_area] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(0),
         Constraint::Length(1),
-        Constraint::Length(1),
+        Constraint::Length(key_rows.len() as u16),
     ])
     .areas(frame.area());
 
     render_tabs(frame, app, header);
 
+    // Once anything is selected in any tab, a summary box takes the bottom
+    // row. Tabs with an explanation box ("What this does") move it to the
+    // bottom right so both sit side by side.
+    let has_detail = matches!(app.tab, Tab::Targets | Tab::Packages);
+    let (main, summary_area, detail_slot) = if app.has_selection() {
+        let [main, bottom] =
+            Layout::vertical([Constraint::Min(0), Constraint::Length(SUMMARY_HEIGHT)]).areas(body);
+        if has_detail {
+            let [left, right] =
+                Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
+                    .areas(bottom);
+            (main, Some(left), Some(right))
+        } else {
+            (main, Some(bottom), None)
+        }
+    } else {
+        (body, None, None)
+    };
+
     match app.tab {
-        Tab::Overview => overview::render(frame, app, body),
-        Tab::Cache => cache_tab::render(frame, app, body),
-        Tab::Packages => packages_tab::render(frame, app, body),
-        Tab::SysInfo => sysinfo_tab::render(frame, app, body),
-        Tab::Log => log_tab::render(frame, app, body),
+        Tab::Directories => overview::render(frame, app, main),
+        Tab::Targets => cache_tab::render(frame, app, main, detail_slot),
+        Tab::Packages => packages_tab::render(frame, app, main, detail_slot),
+        Tab::SysInfo => sysinfo_tab::render(frame, app, main),
+        Tab::Log => log_tab::render(frame, app, main),
+    }
+    if let Some(area) = summary_area {
+        render_selection_summary(frame, app, area);
     }
 
     render_status(frame, app, status_line);
-    render_keys(frame, app, keys_line);
+    frame.render_widget(Paragraph::new(key_rows), keys_area);
 
     if app.confirm_pending {
         render_confirm_overlay(frame, app);
     }
-    if app.pkg_confirm {
-        render_pkg_confirm_overlay(frame, app);
-    }
     if app.show_help {
         render_help_overlay(frame, app);
     }
+}
+
+/// Height of the bottom selection-summary row (matches the Targets tab's
+/// "What this does" box so the two line up).
+const SUMMARY_HEIGHT: u16 = 7;
+
+/// Truncate `s` to at most `max` chars, ending in `…` when cut.
+fn ellipsize(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    if max == 0 {
+        return String::new();
+    }
+    let mut out: String = s.chars().take(max - 1).collect();
+    out.push('…');
+    out
+}
+
+/// Bottom box: everything selected for deletion across all tabs.
+fn render_selection_summary(frame: &mut Frame, app: &App, area: Rect) {
+    let t = &app.theme;
+    let title = format!(
+        "Selected for deletion — {} item(s) · ~{}",
+        app.selection_count(),
+        human(app.selection_total())
+    );
+    let block = titled_block(t, &title).border_style(Style::default().fg(t.danger));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let dir_names: Vec<String> = app
+        .marked
+        .iter()
+        .map(|m| {
+            let name = m
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| m.path.display().to_string());
+            if m.is_dir { format!("{name}/") } else { name }
+        })
+        .collect();
+    let target_names: Vec<String> =
+        app.selected_targets().iter().map(|x| x.label.clone()).collect();
+    let pkg_names: Vec<String> = app.marked_pkgs().iter().map(|p| p.name.clone()).collect();
+
+    let rows = [
+        ("Directories", dir_names, app.marked_total()),
+        ("Targets", target_names, app.selected_targets_total()),
+        ("Packages", pkg_names, app.marked_pkgs_total()),
+    ];
+    let mut lines: Vec<Line> = Vec::new();
+    for (label, names, bytes) in rows {
+        if names.is_empty() {
+            continue;
+        }
+        let head = format!(" {label:<12}{:>3}  {:>10}   ", names.len(), human(bytes));
+        let room = (inner.width as usize).saturating_sub(head.chars().count());
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {label:<12}"), Style::default().fg(t.text).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format!("{:>3}  {:>10}   ", names.len(), human(bytes)),
+                Style::default().fg(t.accent),
+            ),
+            Span::styled(ellipsize(&names.join(", "), room), Style::default().fg(t.muted)),
+        ]));
+    }
+    // Pin the hint to the last inner row.
+    while lines.len() + 1 < inner.height as usize {
+        lines.push(Line::default());
+    }
+    let mut hint = vec![
+        Span::raw(" "),
+        Span::styled("⏎", Style::default().fg(t.accent).add_modifier(Modifier::BOLD)),
+        Span::styled(" review & clean all", Style::default().fg(t.muted)),
+    ];
+    if app.selection_needs_root() {
+        hint.push(Span::styled("  · needs sudo", Style::default().fg(t.warn)));
+    }
+    lines.push(Line::from(hint));
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 /// A short block ramp tinted on the active theme's faint→accent gradient. At
@@ -200,76 +304,96 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(line), area);
 }
 
-fn render_keys(frame: &mut Frame, app: &App, area: Rect) {
-    let t = &app.theme;
-    let pairs: &[(&str, &str)] = if app.confirm_pending {
-        &[("y", "clean"), ("n/Esc", "keep everything")]
-    } else if app.pkg_confirm {
-        &[("y", "uninstall"), ("n/Esc", "keep everything")]
-    } else if app.pkg_filter_input {
-        &[("type", "filter"), ("⏎", "keep filter"), ("Esc", "clear")]
-    } else {
-        match app.tab {
-            Tab::Overview => &[
+/// Every key that does something in the current context, in display order.
+fn key_pairs(app: &App) -> Vec<(&'static str, &'static str)> {
+    if app.confirm_pending {
+        return vec![("y", "clean everything listed"), ("n/Esc", "cancel")];
+    }
+    if app.show_help {
+        return vec![("any key", "close help")];
+    }
+    if app.tab == Tab::Packages && app.pkg_filter_input {
+        return vec![("type", "filter"), ("⌫", "delete char"), ("⏎", "keep filter"), ("Esc", "clear")];
+    }
+    let mut pairs: Vec<(&'static str, &'static str)> = match app.tab {
+        Tab::Directories => vec![
+            ("j/k", "move"),
+            ("g/G", "top/bottom"),
+            ("l/→", "open dir"),
+            ("h/←", "back"),
+            ("Space", "mark"),
+            ("o", "file manager"),
+            ("r", "rescan"),
+        ],
+        Tab::Targets => vec![
+            ("j/k", "move"),
+            ("Space", "mark"),
+            ("a", "mark all safe"),
+            ("A", "unmark all targets"),
+        ],
+        Tab::Packages => {
+            let mut v = vec![
                 ("j/k", "move"),
-                ("l/⏎", "open dir"),
-                ("h", "back"),
-                ("r", "rescan"),
-                ("Tab", "next tab"),
-                ("?", "help"),
-                ("q", "quit"),
-            ],
-            Tab::Cache => &[
-                ("j/k", "move"),
-                ("Space", "mark"),
-                ("a", "all safe"),
-                ("A", "none"),
-                ("⏎", "preview + clean"),
-                ("?", "help"),
-                ("q", "quit"),
-            ],
-            Tab::Packages => &[
-                ("j/k", "move"),
+                ("g/G", "top/bottom"),
+                ("PgUp/PgDn", "page"),
                 ("Space", "mark"),
                 ("s", "sort"),
                 ("/", "filter"),
-                ("d/⏎", "uninstall marked"),
-                ("r", "reload"),
-                ("?", "help"),
-                ("q", "quit"),
-            ],
-            Tab::Log => &[
-                ("j/k", "scroll"),
-                ("g/G", "top/bottom"),
-                ("Tab", "next tab"),
-                ("?", "help"),
-                ("q", "quit"),
-            ],
-            Tab::SysInfo => &[("Tab", "next tab"), ("?", "help"), ("q", "quit")],
+            ];
+            if !app.pkg_filter.is_empty() {
+                v.push(("Esc", "clear filter"));
+            }
+            v.push(("r", "reload"));
+            v
         }
+        Tab::Log => vec![("j/k", "scroll"), ("g/G", "top/bottom")],
+        Tab::SysInfo => vec![],
     };
-    let mut spans: Vec<Span> = vec![Span::raw(" ")];
-    for (i, (key, action)) in pairs.iter().enumerate() {
-        if i > 0 {
-            spans.push(Span::styled("  ·  ", Style::default().fg(t.faint)));
+    pairs.extend([
+        ("⏎", "clean selected"),
+        ("Tab/1-5", "switch tab"),
+        ("t/T", "theme"),
+        ("?", "help"),
+        ("q", "quit"),
+    ]);
+    pairs
+}
+
+/// Key guide laid out into as many rows as `width` needs, with the version
+/// stamp right-aligned on the last row when it fits. Width-1 glyphs only, so
+/// char counts suffice.
+fn key_lines(app: &App, width: u16) -> Vec<Line<'static>> {
+    let t = &app.theme;
+    let width = width as usize;
+    const SEP: &str = "  ·  ";
+    let mut rows: Vec<Vec<Span<'static>>> = vec![vec![Span::raw(" ")]];
+    let mut used = 1usize;
+    for (key, action) in key_pairs(app) {
+        let item_w = key.chars().count() + 1 + action.chars().count();
+        let row_has_items = rows.last().map(|r| r.len() > 1).unwrap_or(false);
+        if row_has_items && used + SEP.len() + item_w > width {
+            rows.push(vec![Span::raw(" ")]);
+            used = 1;
         }
-        spans.push(Span::styled(
-            *key,
-            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-        ));
-        spans.push(Span::styled(format!(" {action}"), Style::default().fg(t.muted)));
+        let row = rows.last_mut().expect("at least one row");
+        if row.len() > 1 {
+            row.push(Span::styled(SEP, Style::default().fg(t.faint)));
+            used += SEP.chars().count();
+        }
+        row.push(Span::styled(key, Style::default().fg(t.accent).add_modifier(Modifier::BOLD)));
+        row.push(Span::styled(format!(" {action}"), Style::default().fg(t.muted)));
+        used += item_w;
     }
 
-    // Right-aligned version stamp in the bottom corner. Dropped silently when
-    // the keybind hints already fill the row. Width-1 glyphs, so chars suffice.
+    // Right-aligned version stamp in the bottom corner, dropped silently when
+    // the last row is already full.
     let stamp = format!("v{VERSION} ");
-    let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
-    if let Some(pad) = (area.width as usize).checked_sub(used + stamp.chars().count() + 2) {
-        spans.push(Span::raw(" ".repeat(pad + 2)));
-        spans.push(Span::styled(stamp, Style::default().fg(t.faint)));
+    if let Some(pad) = width.checked_sub(used + stamp.chars().count() + 2) {
+        let row = rows.last_mut().expect("at least one row");
+        row.push(Span::raw(" ".repeat(pad + 2)));
+        row.push(Span::styled(stamp, Style::default().fg(t.faint)));
     }
-
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    rows.into_iter().map(Line::from).collect()
 }
 
 pub fn titled_block<'a>(theme: &Theme, title: &'a str) -> Block<'a> {
@@ -306,44 +430,117 @@ fn centered(area: Rect, width: u16, height: u16) -> Rect {
     }
 }
 
+/// The single confirm dialog for the global clean: every selection from every
+/// tab, grouped by where it was marked.
 fn render_confirm_overlay(frame: &mut Frame, app: &App) {
     let t = &app.theme;
     let targets = app.selected_targets();
-    let total: u64 = targets.iter().filter_map(|x| x.size_bytes).sum();
+    let pkgs = app.marked_pkgs();
     let has_caution = targets.iter().any(|x| x.risk == RiskTier::Caution);
-    let needs_sudo = targets.iter().any(|x| x.needs_sudo());
+    let purges_data = pkgs.iter().any(|p| !p.leftover_dirs().is_empty());
+
+    // Cap each section so a huge selection doesn't overflow the screen.
+    const SHOWN: usize = 6;
+    let width: u16 = 72;
+    let text_w = width as usize - 4;
+    let section = |name: &str, n: usize, bytes: u64| {
+        Line::from(vec![
+            Span::styled(
+                format!(" {name} "),
+                Style::default().fg(t.dir).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!("({n} · {})", human(bytes)), Style::default().fg(t.muted)),
+        ])
+    };
+    let more = |n: usize| {
+        Line::from(Span::styled(
+            format!("    … and {} more", n - SHOWN),
+            Style::default().fg(t.faint),
+        ))
+    };
 
     let mut lines: Vec<Line> = vec![Line::default()];
-    for tg in &targets {
-        lines.push(Line::from(vec![
-            Span::raw("  "),
-            risk_badge(t, tg.risk),
-            Span::styled(
-                format!("  {}", tg.label),
-                Style::default().fg(t.text).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!(
-                    "  {}",
-                    tg.size_bytes.map(human).unwrap_or_else(|| "size unknown".into())
+    if !app.marked.is_empty() {
+        lines.push(section("Directories", app.marked.len(), app.marked_total()));
+        for m in app.marked.iter().take(SHOWN) {
+            let size = format!("{:>10}  ", human(m.size));
+            lines.push(Line::from(vec![
+                Span::styled("  ✓ ", Style::default().fg(t.danger).add_modifier(Modifier::BOLD)),
+                Span::styled(size.clone(), Style::default().fg(t.muted)),
+                Span::styled(
+                    ellipsize(&m.path.display().to_string(), text_w.saturating_sub(4 + size.len())),
+                    Style::default().fg(t.text).add_modifier(Modifier::BOLD),
                 ),
-                Style::default().fg(t.muted),
-            ),
-        ]));
+            ]));
+        }
+        if app.marked.len() > SHOWN {
+            lines.push(more(app.marked.len()));
+        }
+        lines.push(Line::default());
     }
-    lines.push(Line::default());
+    if !targets.is_empty() {
+        lines.push(section("Targets", targets.len(), app.selected_targets_total()));
+        for tg in targets.iter().take(SHOWN) {
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                risk_badge(t, tg.risk),
+                Span::styled(
+                    format!("  {}", tg.label),
+                    Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(
+                        "  {}",
+                        tg.size_bytes.map(human).unwrap_or_else(|| "size unknown".into())
+                    ),
+                    Style::default().fg(t.muted),
+                ),
+            ]));
+        }
+        if targets.len() > SHOWN {
+            lines.push(more(targets.len()));
+        }
+        lines.push(Line::default());
+    }
+    if !pkgs.is_empty() {
+        lines.push(section("Packages to uninstall", pkgs.len(), app.marked_pkgs_total()));
+        for p in pkgs.iter().take(SHOWN) {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  ● {:<8}", p.source.to_string()),
+                    Style::default().fg(t.muted),
+                ),
+                Span::styled(
+                    format!(" {}", p.name),
+                    Style::default().fg(t.text).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("  {}", human(p.size)), Style::default().fg(t.muted)),
+            ]));
+        }
+        if pkgs.len() > SHOWN {
+            lines.push(more(pkgs.len()));
+        }
+        lines.push(Line::default());
+    }
+
     lines.push(Line::from(vec![
         Span::raw("  "),
         Span::styled("Estimated reclaim: ", Style::default().fg(t.muted)),
         Span::styled(
-            human(total),
+            human(app.selection_total()),
             Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
         ),
     ]));
-    if needs_sudo {
+    if app.selection_needs_root() {
         lines.push(Line::from(Span::styled(
             "  Needs sudo — the password prompt appears outside the TUI.",
             Style::default().fg(t.muted),
+        )));
+    }
+    if purges_data {
+        lines.push(Line::from(Span::styled(
+            "  ▲ Leftover config/data folders of removed packages are purged.",
+            Style::default().fg(t.warn),
         )));
     }
     if has_caution {
@@ -352,22 +549,19 @@ fn render_confirm_overlay(frame: &mut Frame, app: &App) {
             Style::default().fg(t.danger).add_modifier(Modifier::BOLD),
         )));
     }
+    lines.push(Line::from(Span::styled(
+        "  This deletes for real — there is no undo.",
+        Style::default().fg(t.muted),
+    )));
     lines.push(Line::default());
     lines.push(Line::from(vec![
         Span::raw("  "),
-        Span::styled(
-            "y",
-            Style::default().fg(t.safe).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" clean it up      ", Style::default().fg(t.text)),
-        Span::styled(
-            "n",
-            Style::default().fg(t.danger).add_modifier(Modifier::BOLD),
-        ),
+        Span::styled("y", Style::default().fg(t.safe).add_modifier(Modifier::BOLD)),
+        Span::styled(" clean it all up      ", Style::default().fg(t.text)),
+        Span::styled("n", Style::default().fg(t.danger).add_modifier(Modifier::BOLD)),
         Span::styled(" keep everything", Style::default().fg(t.text)),
     ]));
 
-    let width = 62;
     let height = lines.len() as u16 + 2;
     let area = centered(frame.area(), width, height);
     frame.render_widget(Clear, area);
@@ -377,93 +571,11 @@ fn render_confirm_overlay(frame: &mut Frame, app: &App) {
         .style(overlay_style(t))
         .border_style(Style::default().fg(t.accent))
         .title(Span::styled(
-            " Confirm cleanup — nothing deleted yet ",
-            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-        ));
-    frame.render_widget(Paragraph::new(lines).block(block), area);
-}
-
-fn render_pkg_confirm_overlay(frame: &mut Frame, app: &App) {
-    let t = &app.theme;
-    let marked = app.marked_pkgs();
-    let total: u64 = marked.iter().map(|p| p.size).sum();
-    let needs_sudo = app.pkg_marked_needs_root();
-    let purges_data = marked.iter().any(|p| !p.leftover_dirs().is_empty());
-
-    let mut lines: Vec<Line> = vec![Line::default()];
-    // Cap the listing so a huge selection doesn't overflow the screen.
-    const SHOWN: usize = 12;
-    for p in marked.iter().take(SHOWN) {
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!("  ● {:<8}", p.source.to_string()),
-                Style::default().fg(t.muted),
+            format!(
+                " Confirm cleanup — {} item(s), nothing deleted yet ",
+                app.selection_count()
             ),
-            Span::styled(
-                format!(" {}", p.name),
-                Style::default().fg(t.text).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(format!("  {}", human(p.size)), Style::default().fg(t.muted)),
-        ]));
-    }
-    if marked.len() > SHOWN {
-        lines.push(Line::from(Span::styled(
-            format!("  … and {} more", marked.len() - SHOWN),
-            Style::default().fg(t.faint),
-        )));
-    }
-    lines.push(Line::default());
-    lines.push(Line::from(vec![
-        Span::raw("  "),
-        Span::styled("Frees about: ", Style::default().fg(t.muted)),
-        Span::styled(
-            human(total),
             Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-        ),
-    ]));
-    lines.push(Line::from(Span::styled(
-        "  Caches and app data are removed too where possible.",
-        Style::default().fg(t.muted),
-    )));
-    if purges_data {
-        lines.push(Line::from(Span::styled(
-            "  ▲ Leftover config/data folders in your home will be purged.",
-            Style::default().fg(t.warn),
-        )));
-    }
-    if needs_sudo {
-        lines.push(Line::from(Span::styled(
-            "  Needs sudo — the password prompt appears outside the TUI.",
-            Style::default().fg(t.muted),
-        )));
-    }
-    lines.push(Line::default());
-    lines.push(Line::from(vec![
-        Span::raw("  "),
-        Span::styled(
-            "y",
-            Style::default().fg(t.danger).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" uninstall them      ", Style::default().fg(t.text)),
-        Span::styled(
-            "n",
-            Style::default().fg(t.safe).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" keep everything", Style::default().fg(t.text)),
-    ]));
-
-    let width = 64;
-    let height = lines.len() as u16 + 2;
-    let area = centered(frame.area(), width, height);
-    frame.render_widget(Clear, area);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Thick)
-        .style(overlay_style(t))
-        .border_style(Style::default().fg(t.danger))
-        .title(Span::styled(
-            format!(" Uninstall {} package(s) — nothing removed yet ", marked.len()),
-            Style::default().fg(t.danger).add_modifier(Modifier::BOLD),
         ));
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
@@ -488,29 +600,33 @@ fn render_help_overlay(frame: &mut Frame, app: &App) {
     let lines = vec![
         Line::default(),
         section("Everywhere"),
-        key("Tab / 1-5", "switch tabs"),
+        key("Tab / 1-5", "switch tabs (Shift-Tab goes back)"),
+        key("Space", "mark / unmark (Directories, Targets, Packages)"),
+        key("⏎", "review & clean everything marked, all tabs"),
         key("?", "this help"),
         key("q / Ctrl-c", "quit"),
         Line::default(),
-        section("Overview (drill like ncdu)"),
+        section("Directories (drill like ncdu)"),
         key("j k / ↑↓", "move"),
-        key("l / ⏎ / →", "open directory (works mid-scan)"),
+        key("l / →", "open directory (works mid-scan)"),
         key("h / ← / ⌫", "back up one level"),
         key("g / G", "jump to top / bottom"),
+        key("o", "open in file manager"),
         key("r", "rescan this directory"),
         Line::default(),
-        section("Clean"),
-        key("Space", "mark / unmark target"),
-        key("a / A", "mark all Safe / clear all"),
-        key("⏎", "preview, then confirm"),
+        section("Targets"),
+        key("j k / ↑↓", "move"),
+        key("a / A", "mark all Safe / unmark all targets"),
         Line::default(),
         section("Packages"),
-        key("Space", "mark / unmark for uninstall"),
+        key("j k / g G", "move / jump to top, bottom"),
+        key("PgUp / PgDn", "page"),
         key("s", "cycle sort (size / name / source)"),
-        key("/", "filter by name"),
-        key("d / ⏎", "uninstall marked (confirms first)"),
+        key("/ · Esc", "filter by name · clear filter"),
         key("r", "reload package list"),
         Line::default(),
+        section("Log"),
+        key("j k / g G", "scroll / jump to top, bottom"),
         Line::default(),
         section("Look"),
         key("t / T", "next / previous color theme"),
@@ -520,7 +636,7 @@ fn render_help_overlay(frame: &mut Frame, app: &App) {
             Style::default().fg(t.muted),
         )),
     ];
-    let area = centered(frame.area(), 56, lines.len() as u16 + 2);
+    let area = centered(frame.area(), 64, lines.len() as u16 + 2);
     frame.render_widget(Clear, area);
     let block = Block::default()
         .borders(Borders::ALL)

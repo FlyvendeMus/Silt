@@ -1,4 +1,4 @@
-//! Clean tab: checklist of cleanup targets with sizes and risk tiers.
+//! Targets tab: checklist of cleanup targets with sizes and risk tiers.
 
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -10,9 +10,18 @@ use crate::app::App;
 
 use super::{human, risk_badge, risk_color, spinner, titled_block};
 
-pub fn render(frame: &mut Frame, app: &App, area: Rect) {
-    let [list_area, detail_area] =
-        Layout::vertical([Constraint::Min(0), Constraint::Length(7)]).areas(area);
+/// `detail_slot`: where the "What this does" box goes when the caller has
+/// already laid out the bottom row (selection summary on the left, this box on
+/// the right). `None` → the box sits full-width under the list.
+pub fn render(frame: &mut Frame, app: &App, area: Rect, detail_slot: Option<Rect>) {
+    let (list_area, detail_area) = match detail_slot {
+        Some(slot) => (area, slot),
+        None => {
+            let [list, detail] =
+                Layout::vertical([Constraint::Min(0), Constraint::Length(7)]).areas(area);
+            (list, detail)
+        }
+    };
 
     render_list(frame, app, list_area);
     render_detail(frame, app, detail_area);

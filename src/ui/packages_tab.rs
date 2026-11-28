@@ -1,5 +1,5 @@
 //! Packages tab: every installed package (system PM, Flatpak, Snap) with
-//! sizes, sortable and filterable, mark-and-uninstall like the Clean tab.
+//! sizes, sortable and filterable, mark-and-uninstall like the Targets tab.
 
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -14,13 +14,17 @@ use super::{human, spinner, titled_block, usage_bar};
 
 const BAR_WIDTH: usize = 12;
 
-pub fn render(frame: &mut Frame, app: &App, area: Rect) {
-    let [summary_area, list_area, detail_area] = Layout::vertical([
+/// `detail_slot`: see `cache_tab::render` — an externally placed box for the
+/// "What uninstalling does" panel, or `None` to stack it under the list.
+pub fn render(frame: &mut Frame, app: &App, area: Rect, detail_slot: Option<Rect>) {
+    let detail_height = if detail_slot.is_some() { 0 } else { 6 };
+    let [summary_area, list_area, own_detail] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(0),
-        Constraint::Length(6),
+        Constraint::Length(detail_height),
     ])
     .areas(area);
+    let detail_area = detail_slot.unwrap_or(own_detail);
 
     render_summary(frame, app, summary_area);
     render_list(frame, app, list_area);
