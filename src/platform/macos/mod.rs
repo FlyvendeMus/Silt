@@ -1,6 +1,7 @@
 //! macOS backend: Homebrew, Xcode developer data, ~/Library caches and logs.
 
 mod apps;
+mod orphans;
 mod packages;
 mod targets;
 
@@ -54,7 +55,9 @@ impl Platform for MacOs {
     }
 
     fn targets(profile: &SystemProfile, _config: &Config) -> Vec<CleanupTarget> {
-        targets::detect(&profile.details)
+        let mut t = targets::detect(&profile.details);
+        t.extend(orphans::detect());
+        t
     }
 
     fn packages(profile: &SystemProfile) -> (Vec<Package>, Vec<String>) {

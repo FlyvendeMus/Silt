@@ -1968,7 +1968,11 @@ fn uninstall_apps_worker(tx: &Sender<CleanupMsg>, apps: Vec<InstalledApp>, inter
                 new_size: None,
             });
         };
-        if app.protected.is_some() || app.path.extension().is_none_or(|e| e != "app") {
+        // A removable app is a `.app` bundle, or a bundle-less install folder
+        // that sits directly in an Applications folder (/Applications/Factorio).
+        let removable_shape = app.path.extension().is_some_and(|e| e == "app")
+            || app.path.parent().is_some_and(|p| app_roots.iter().any(|r| r == p));
+        if app.protected.is_some() || !removable_shape {
             send(format!("   ERROR: refusing to remove {}", app.path.display()));
             done(false, 0);
             continue;

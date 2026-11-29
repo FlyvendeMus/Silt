@@ -3,6 +3,7 @@
 //! outside this registry is ever deleted.
 
 pub mod containers;
+pub mod dev_tools;
 pub mod user_cache;
 
 use std::fmt;
@@ -45,6 +46,10 @@ pub enum Category {
     PackageManager,
     SystemLogs,
     UserCache,
+    /// Developer-tool data: toolchains, model stores, per-project build output.
+    DevTools,
+    /// Data left behind by apps that are no longer installed.
+    Leftovers,
     Containers,
     Trash,
     /// Arbitrary folders the user hand-picked in the Directories tab's mark-and-
@@ -62,6 +67,8 @@ impl fmt::Display for Category {
             Category::PackageManager => "Package manager",
             Category::SystemLogs => "System logs",
             Category::UserCache => "User cache",
+            Category::DevTools => "Developer tools",
+            Category::Leftovers => "Leftovers",
             Category::Containers => "Containers",
             Category::Trash => "Trash",
             Category::Marked => "Marked folders",
@@ -505,6 +512,7 @@ impl Drop for SudoKeepalive {
 pub fn build_registry(profile: &SystemProfile, config: &Config) -> Vec<CleanupTarget> {
     let mut targets = crate::platform::targets(profile, config);
     targets.extend(user_cache::detect());
+    targets.extend(dev_tools::detect());
     targets.extend(containers::detect(profile));
     targets
 }

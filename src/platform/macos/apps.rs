@@ -14,13 +14,13 @@ use crate::scanner::walker::path_size;
 
 /// How a search directory's entries are matched against an app.
 #[derive(Clone, Copy)]
-struct SearchDir {
-    rel: &'static str,
+pub(super) struct SearchDir {
+    pub(super) rel: &'static str,
     /// Also match an entry named exactly like the app ("Application
     /// Support/Discord"). Only where vendors actually do that.
-    by_name: bool,
+    pub(super) by_name: bool,
     /// App-group containers: `TEAMID.com.vendor.app`, `group.com.vendor.app`.
-    group: bool,
+    pub(super) group: bool,
 }
 
 const fn d(rel: &'static str, by_name: bool, group: bool) -> SearchDir {
@@ -28,7 +28,7 @@ const fn d(rel: &'static str, by_name: bool, group: bool) -> SearchDir {
 }
 
 /// Relative to `~/Library`.
-const USER_DIRS: &[SearchDir] = &[
+pub(super) const USER_DIRS: &[SearchDir] = &[
     d("Application Support", true, false),
     d("Application Scripts", false, false),
     d("Caches", true, false),
@@ -45,7 +45,7 @@ const USER_DIRS: &[SearchDir] = &[
 ];
 
 /// Relative to `/Library` (machine-wide; usually root-owned).
-const SYSTEM_DIRS: &[SearchDir] = &[
+pub(super) const SYSTEM_DIRS: &[SearchDir] = &[
     d("Application Support", true, false),
     d("Caches", false, false),
     d("LaunchAgents", false, false),
@@ -56,20 +56,20 @@ const SYSTEM_DIRS: &[SearchDir] = &[
 ];
 
 /// File suffixes stripped before comparing an entry to a bundle id.
-const SUFFIXES: &[&str] = &[".plist", ".savedState", ".binarycookies"];
+pub(super) const SUFFIXES: &[&str] = &[".plist", ".savedState", ".binarycookies"];
 
 pub fn list_installed() -> (Vec<InstalledApp>, Vec<String>) {
     let mut warnings = Vec::new();
     let home = dirs::home_dir();
 
-    let mut roots = vec![PathBuf::from("/Applications")];
-    if let Some(h) = &home {
-        roots.push(h.join("Applications"));
-    }
     let mut bundles = Vec::new();
-    for root in &roots {
-        find_bundles(root, 0, &mut bundles);
+    for (root, max) in app_roots(home.as_deref()) {
+        find_bundles(&root, 0, max, &mut bundles);
     }
+    let opaque = opaque_app_folders(&bundles);
+    bundles.extend(opaque);
+    bundles.sort();
+    bundles.dedup();
     if bundles.is_empty() {
         warnings.push("no applications found in /Applications or ~/Applications".into());
         return (Vec::new(), warnings);
@@ -148,30 +148,102 @@ pub fn list_installed() -> (Vec<InstalledApp>, Vec<String>) {
 
 /// Collect `.app` bundles under `dir`, descending into plain folders (vendor
 /// suites like "Adobe Photoshop 2026/") but never into a bundle.
-fn find_bundles(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+pub(super) fn find_bundles(dir: &Path, depth: usize, max: usize, out: &mut Vec<PathBuf>) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
     let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
     entries.sort();
     for p in entries {
-        // Symlinked apps point elsewhere; deleting the link frees nothing.
         let Ok(meta) = p.symlink_metadata() else { continue };
+        if meta.file_type().is_symlink() {
+            // A linked app (`ln -s ~/Games/X.app /Applications`): the real
+            // bundle is what holds the bytes, so list that instead.
+            if p.extension().is_some_and(|e| e == "app") {
+                if let Ok(real) = p.canonicalize() {
+                    if real.is_dir() && !real.starts_with("/System") {
+                        out.push(real);
+                    }
+                }
+            }
+            continue;
+        }
         if !meta.is_dir() {
             continue;
         }
-        if p.extension().is_some_and(|e| e == "app") {
+        if p.extension().is_some_and(|e| e == "app") || is_bundle_dir(&p) {
             out.push(p);
-        } else if depth < 2 {
-            find_bundles(&p, depth + 1, out);
+        } else if depth < max {
+            find_bundles(&p, depth + 1, max, out);
         }
     }
 }
 
+/// An application bundle that lacks the `.app` extension (some vendors ship
+/// `/Applications/Name/Contents/Info.plist` with a plain folder name).
+fn is_bundle_dir(p: &Path) -> bool {
+    p.join("Contents/Info.plist").is_file() && p.join("Contents/MacOS").is_dir()
+}
+
+/// Where applications live, with how many folder levels to descend. Vendor
+/// suites nest (`Adobe Photoshop 2026/…app`); games and casks sit deeper.
+pub(super) fn app_roots(home: Option<&Path>) -> Vec<(PathBuf, usize)> {
+    let mut roots = vec![(PathBuf::from("/Applications"), 2)];
+    if let Some(h) = home {
+        roots.push((h.join("Applications"), 2));
+        // Loose downloads people run straight from where they landed.
+        for loose in ["Downloads", "Desktop", "Documents"] {
+            roots.push((h.join(loose), 0));
+        }
+        // Launchers that install games as bundles under Application Support.
+        for rel in [
+            "Library/Application Support/Steam/steamapps/common",
+            "Library/Application Support/Battle.net/Versions",
+            "Library/Application Support/Epic/EpicGamesLauncher/Data/Games",
+            "Library/Application Support/Sandbox Interactive GmbH/Albion Online Launcher/game",
+        ] {
+            roots.push((h.join(rel), 2));
+        }
+    }
+    // Epic Games installs for every user of the machine.
+    roots.push((PathBuf::from("/Users/Shared/Epic Games"), 2));
+    // Casks whose app was never moved into /Applications live in the Caskroom.
+    for prefix in ["/opt/homebrew", "/usr/local"] {
+        roots.push((Path::new(prefix).join("Caskroom"), 2));
+    }
+    roots
+}
+
 fn bundle_stem(path: &Path) -> String {
-    path.file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
+    let name = if path.extension().is_some_and(|e| e == "app") {
+        path.file_stem()
+    } else {
+        path.file_name()
+    };
+    name.map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string())
+}
+
+/// Top-level `/Applications` folders that hold an app but no bundle (games,
+/// Java/Unix-style installs like `/Applications/Factorio`). Listed as one app
+/// each so their size and `~/Library` leftovers are visible and removable.
+fn opaque_app_folders(bundles: &[PathBuf]) -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir("/Applications") else {
+        return Vec::new();
+    };
+    rd.flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
+            let is_plain_dir = p.symlink_metadata().is_ok_and(|m| m.is_dir());
+            let skip = name.starts_with('.')
+                || name == "Utilities"
+                || name.ends_with(".localized")
+                || p.extension().is_some_and(|x| x == "app");
+            let holds_bundle = bundles.iter().any(|b| b.starts_with(&p));
+            (is_plain_dir && !skip && !holds_bundle).then_some(p)
+        })
+        .collect()
 }
 
 /// `Contents/Info.plist` as JSON (handles binary plists via `plutil`).
@@ -184,6 +256,14 @@ fn read_info_plist(app: &Path) -> serde_json::Map<String, Value> {
     .and_then(|s| serde_json::from_str::<Value>(&s).ok())
     .and_then(|v| v.as_object().cloned())
     .unwrap_or_default()
+}
+
+/// `CFBundleIdentifier` of a bundle on disk, lowercased.
+pub(super) fn bundle_id_of(app: &Path) -> Option<String> {
+    read_info_plist(app)
+        .get("CFBundleIdentifier")
+        .and_then(Value::as_str)
+        .map(str::to_ascii_lowercase)
 }
 
 /// Reverse-DNS ids only. Bundle ids are also interpolated into AppleScript
@@ -352,7 +432,7 @@ fn entry_matches(entry: &str, id: Option<&str>, app_name: &str, spec: SearchDir)
 
 /// Last line of defence: only direct children of a known Library folder,
 /// never a protected system path.
-fn safe_leftover(path: &Path) -> bool {
+pub(super) fn safe_leftover(path: &Path) -> bool {
     let protected = crate::platform::protected_paths();
     if protected.iter().any(|p| p == path) {
         return false;
@@ -513,7 +593,7 @@ mod tests {
         }
         eprintln!("found {} apps", apps.len());
         for a in &apps {
-            assert!(a.path.extension().is_some_and(|e| e == "app"));
+            assert!(a.path.is_dir(), "{}", a.path.display());
             if a.name == "__never__" {
                 let _ = quit_if_running(a);
             }

@@ -91,10 +91,25 @@ trait.
 journal, core dumps, old Debian kernels, Flatpak and Snap. Release binaries
 are static musl builds.
 
-**macOS.** Homebrew formulae and casks appear in the Packages tab.
+**macOS.** Homebrew formulae and casks appear in the Packages tab, and
+the Apps tab lists every `.app` (plus bundle-less folders in
+`/Applications`, linked apps, loose apps in Downloads/Desktop/Documents,
+game-launcher installs and Caskroom apps) with the files each one scatters
+across `~/Library` and `/Library`.
+
 Targets include `brew cleanup`, `brew autoremove`, Xcode DerivedData,
 DeviceSupport, Archives (Caution), simulator caches, unavailable
-simulators, `~/Library/Logs`, crash reports and the Trash. `com.apple.*`
-caches are never touched. Reading `~/.Trash` requires Full Disk Access
-for your terminal; without it, the Trash target doesn't appear. Config
-lives in `~/Library/Application Support/silt/config.toml`.
+simulators, `~/Library/Logs`, crash reports, the Trash, Android SDK parts,
+Unity and Claude VM caches, Electron/Chromium web caches, old installers in
+Downloads, iOS backups and Mail downloads (Full Disk Access), staged macOS
+updates and Time Machine local snapshots. Shared developer targets cover
+Gradle, Bun, NuGet, Ollama models, pipx, extra rustup toolchains and
+per-project `node_modules`, `target/` and virtualenvs.
+
+**Leftovers.** Library entries named after a bundle id that no installed app,
+package receipt or app name claims are offered as "Leftovers of …" targets.
+The check is skipped entirely when Spotlight's app index looks incomplete.
+`com.apple.*`, system and SDK ids are never touched, and containers need Full
+Disk Access. Reading `~/.Trash` also requires it; without it the Trash target
+falls back to asking Finder. Config lives in
+`~/Library/Application Support/silt/config.toml`.
