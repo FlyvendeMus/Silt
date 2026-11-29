@@ -130,7 +130,7 @@ impl Platform for MacOs {
         // /System/Volumes holds the Data volume that /Users etc. are firmlinked
         // into — walking both double-counts everything. /Volumes is external
         // and network disks (the /mnt analogue).
-        [
+        let mut paths: Vec<PathBuf> = [
             "/dev",
             "/Volumes",
             "/System/Volumes",
@@ -139,7 +139,12 @@ impl Platform for MacOs {
         ]
         .into_iter()
         .map(PathBuf::from)
-        .collect()
+        .collect();
+        // File Provider cloud folders (Nextcloud, Google Drive, OneDrive, …)
+        // are not mounts, so mount detection misses them. Walking them is
+        // very slow and can force every file to download.
+        paths.extend(dirs::home_dir().map(|h| h.join("Library/CloudStorage")));
+        paths
     }
 
     fn protected_paths(home: Option<&Path>) -> Vec<PathBuf> {

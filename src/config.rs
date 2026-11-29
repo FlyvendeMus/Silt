@@ -28,7 +28,7 @@ pub struct ScanConfig {
 impl Default for ScanConfig {
     fn default() -> Self {
         ScanConfig {
-            default_root: "~".into(),
+            default_root: "/".into(),
             exclude_paths: crate::platform::default_scan_excludes(),
             follow_symlinks: false,
             include_remote_mounts: false,

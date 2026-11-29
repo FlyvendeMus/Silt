@@ -56,7 +56,7 @@ struct Cli {
     #[arg(long)]
     profile: bool,
 
-    /// Scan root for the Directories tab tab / --json scan (default: config or ~).
+    /// Scan root for the Directories tab tab / --json scan (default: config or /).
     #[arg(long, value_name = "PATH")]
     root: Option<PathBuf>,
 }
