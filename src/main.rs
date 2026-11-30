@@ -5,6 +5,7 @@ mod config;
 mod distro;
 mod packages;
 mod scanner;
+mod selection;
 mod targets;
 mod ui;
 
@@ -54,7 +55,7 @@ struct Cli {
     #[arg(long)]
     profile: bool,
 
-    /// Scan root for the Directories tab tab / --json scan (default: config or ~).
+    /// Scan root for the Directories tab tab / --json scan (default: config or /).
     #[arg(long, value_name = "PATH")]
     root: Option<PathBuf>,
 }
@@ -86,10 +87,10 @@ fn main() -> Result<()> {
     if let Some(root) = cli.root {
         config.scan.default_root = root.display().to_string();
     }
-    let terminal = &mut ratatui::init();
+    let terminal = &mut init_terminal();
     let mut app = App::new(profile, config);
     let result = app.run(terminal);
-    ratatui::restore();
+    restore_terminal();
     if result.is_ok() {
         ui::farewell::print(&app);
     }
@@ -311,4 +312,18 @@ fn headless_clean(profile: &SystemProfile, config: &Config, cli: &Cli) -> Result
     };
     save_headless_log(&log_lines);
     outcome
+}
+
+/// Enter the alternate screen with mouse capture on so the wheel scrolls the
+/// TUI. Dragging inside the app selects and copies text, standing in for the
+/// terminal's own selection, which capture would otherwise block.
+pub fn init_terminal() -> ratatui::DefaultTerminal {
+    let terminal = ratatui::init();
+    let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture);
+    terminal
+}
+
+pub fn restore_terminal() {
+    let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture);
+    ratatui::restore();
 }

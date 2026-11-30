@@ -49,6 +49,7 @@ pub fn classify_fs(fs_type: &str) -> MountKind {
         fs.as_str(),
         "nfs" | "nfs4" | "cifs" | "smbfs" | "smb3" | "afpfs" | "ncpfs" | "9p" | "afs"
             | "glusterfs" | "cephfs" | "ceph" | "lustre" | "ocfs2" | "gfs2" | "davfs"
+            | "webdav"
     ) || fs.starts_with("fuse.sshfs")
         || fs == "sshfs"
         || fs.starts_with("fuse.davfs")
