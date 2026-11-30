@@ -27,7 +27,7 @@ pub struct ScanConfig {
 impl Default for ScanConfig {
     fn default() -> Self {
         ScanConfig {
-            default_root: "~".into(),
+            default_root: "/".into(),
             exclude_paths: vec![
                 PathBuf::from("/mnt"),
                 PathBuf::from("/run/media"),
