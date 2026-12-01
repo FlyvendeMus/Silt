@@ -73,10 +73,15 @@ fn render_list(frame: &mut Frame, app: &App, area: Rect) {
             let cursor_here = i == app.target_cursor;
 
             let checkbox = if checked { "[■]" } else { "[ ]" };
-            let size = tg
-                .size_bytes
-                .map(human)
-                .unwrap_or_else(|| format!("{} sizing", spinner(app)));
+            // Command-only targets (no paths) are never sized in the
+            // background, so don't pretend they're about to be.
+            let size = tg.size_bytes.map(human).unwrap_or_else(|| {
+                if tg.paths.is_empty() {
+                    "size unknown".to_string()
+                } else {
+                    format!("{} sizing", spinner(app))
+                }
+            });
 
             let label_style = if cursor_here {
                 Style::default()
