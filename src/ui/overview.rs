@@ -109,7 +109,7 @@ fn render_scan(frame: &mut Frame, app: &App, area: Rect) {
         return;
     };
 
-    let scanning = app.scan_state == ScanState::Running;
+    let scanning = app.scan_state == ScanState::Running && !level.complete;
     let title = if scanning {
         format!(
             "{} — {} {} sifting… {} entries",

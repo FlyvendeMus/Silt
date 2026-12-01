@@ -63,6 +63,7 @@ struct Cli {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let config = Config::load()?;
+    scanner::walker::set_thread_count(config.scan.threads);
     let profile = SystemProfile::detect();
 
     if cli.profile {
@@ -172,9 +173,11 @@ fn json_report(profile: &SystemProfile, config: &Config, root: Option<PathBuf>) 
                 .map(|m| m.mount_point.clone()),
         );
     }
-    let handle = scanner::start_scan(root.clone(), exclude, config.scan.follow_symlinks);
+    let handle = scanner::start_scan(
+        root.clone(),
+        scanner::ScanOptions { exclude, follow_symlinks: config.scan.follow_symlinks },
+    );
     let mut entries = Vec::new();
-    let mut total_size = 0u64;
     // Surface skipped remote mounts as entries (same as the TUI): size is
     // what the remote reports as used, and it doesn't count into the local
     // total.
@@ -190,22 +193,20 @@ fn json_report(profile: &SystemProfile, config: &Config, root: Option<PathBuf>) 
             }
         }
     }
-    while let Ok(event) = handle.receiver.recv() {
-        match event {
-            scanner::ScanEvent::DirScanned { path, size, is_dir } => {
-                entries.push(json!({
-                    "path": path,
-                    "size_bytes": size,
-                    "is_dir": is_dir,
-                    "remote": false,
-                }));
-            }
-            scanner::ScanEvent::Done { total_size: t } => {
-                total_size = t;
-                break;
-            }
-            _ => {}
+    // Warnings are dropped in headless mode; wait for the walk to finish.
+    for event in handle.receiver.iter() {
+        if matches!(event, scanner::ScanEvent::Done) {
+            break;
         }
+    }
+    let total_size = handle.node.size();
+    for e in handle.node.snapshot() {
+        entries.push(json!({
+            "path": e.path,
+            "size_bytes": e.size,
+            "is_dir": e.is_dir,
+            "remote": false,
+        }));
     }
 
     let report = json!({

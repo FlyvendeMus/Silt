@@ -13,6 +13,7 @@ path = "src/main.rs"
 ratatui = "0.29"
 crossterm = "0.28"
 walkdir = "2"
+rayon = "1"
 sysinfo = "0.33"
 humansize = "2"
 clap = { version = "4", features = ["derive"] }
