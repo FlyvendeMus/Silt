@@ -36,12 +36,13 @@ fn render_list(frame: &mut Frame, app: &App, area: Rect) {
         .filter_map(|tg| tg.size_bytes)
         .sum();
     let title = if app.selected.is_empty() {
-        "Cleanup targets — nothing picked yet".to_string()
+        format!("Cleanup targets — sorted by {}", app.target_sort.label())
     } else {
         format!(
-            "Cleanup targets — {} picked, ~{} to reclaim",
+            "Cleanup targets — {} picked, ~{} to reclaim · by {}",
             app.selected.len(),
-            human(selected_total)
+            human(selected_total),
+            app.target_sort.label()
         )
     };
     let block = titled_block(t, &title);

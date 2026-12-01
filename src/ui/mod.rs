@@ -330,6 +330,7 @@ fn key_pairs(app: &App) -> Vec<(&'static str, &'static str)> {
             ("Space", "mark"),
             ("a", "mark all safe"),
             ("A", "unmark all targets"),
+            ("s", "sort"),
         ],
         Tab::Packages => {
             let mut v = vec![
@@ -617,6 +618,7 @@ fn render_help_overlay(frame: &mut Frame, app: &App) {
         section("Targets"),
         key("j k / ↑↓", "move"),
         key("a / A", "mark all Safe / unmark all targets"),
+        key("s", "cycle sort (size / caution level)"),
         Line::default(),
         section("Packages"),
         key("j k / g G", "move / jump to top, bottom"),
