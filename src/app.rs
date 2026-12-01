@@ -147,6 +147,7 @@ pub struct App {
     pub targets: Vec<CleanupTarget>,
     pub selected: HashSet<String>,
     pub target_cursor: usize,
+    pub target_sort: TargetSort,
     sizing_rx: Option<Receiver<(String, u64)>>,
 
     // Plan / confirm / execution. One confirm dialog covers every selection
@@ -223,6 +224,7 @@ impl App {
             targets,
             selected: HashSet::new(),
             target_cursor: 0,
+            target_sort: TargetSort::Size,
             sizing_rx: None,
             confirm_pending: false,
             pending_root_auth: false,
@@ -572,6 +574,7 @@ impl App {
         // Target sizing results.
         if let Some(rx) = &self.sizing_rx {
             let mut finished = false;
+            let mut resort = false;
             while let Ok(msg) = rx.try_recv() {
                 let (id, size) = msg;
                 if id == "\0done" {
@@ -580,7 +583,11 @@ impl App {
                 }
                 if let Some(t) = self.targets.iter_mut().find(|t| t.id == id) {
                     t.size_bytes = Some(size);
+                    resort = true;
                 }
+            }
+            if resort {
+                self.sort_targets();
             }
             if finished {
                 self.sizing_rx = None;
@@ -684,6 +691,7 @@ impl App {
                 }
             }
             if all_done {
+                self.sort_targets();
                 self.cleanup_running = false;
                 self.cleanup_rx = None;
                 // Deletions changed on-disk sizes: patch the scanned tree
@@ -1102,6 +1110,14 @@ impl App {
             KeyCode::Up | KeyCode::Char('k') => {
                 self.target_cursor = self.target_cursor.saturating_sub(1);
             }
+            KeyCode::Char('s') => {
+                self.target_sort = self.target_sort.next();
+                self.sort_targets();
+                self.set_status(
+                    StatusKind::Info,
+                    format!("Sorted by {}.", self.target_sort.label()),
+                );
+            }
             KeyCode::Char(' ') => {
                 if let Some(t) = self.targets.get(self.target_cursor) {
                     let id = t.id.clone();
@@ -1204,6 +1220,30 @@ impl App {
         }
         self.pkg_view = view;
         self.pkg_cursor = self.pkg_cursor.min(self.pkg_view.len().saturating_sub(1));
+    }
+
+    /// Re-sort `targets` per `target_sort`, keeping the cursor on the same
+    /// target. Unsized targets sink to the bottom of the size order.
+    pub fn sort_targets(&mut self) {
+        let cursor_id = self.targets.get(self.target_cursor).map(|t| t.id.clone());
+        let size = |t: &CleanupTarget| std::cmp::Reverse(t.size_bytes);
+        match self.target_sort {
+            TargetSort::Size => self.targets.sort_by_key(size),
+            // Safest first, biggest first within a tier.
+            TargetSort::Caution => self.targets.sort_by_key(|t| {
+                let rank = match t.risk {
+                    RiskTier::Safe => 0,
+                    RiskTier::Moderate => 1,
+                    RiskTier::Caution => 2,
+                };
+                (rank, size(t))
+            }),
+        }
+        if let Some(id) = cursor_id {
+            if let Some(pos) = self.targets.iter().position(|t| t.id == id) {
+                self.target_cursor = pos;
+            }
+        }
     }
 
     /// Package under the Packages-tab cursor, honoring filter + sort.
@@ -1753,6 +1793,29 @@ fn uninstall_pkgs_worker(tx: &Sender<CleanupMsg>, pkgs: Vec<Package>, interactiv
 }
 
 use crate::targets::path_needs_root;
+
+/// Sort order for the Targets tab. `s` cycles through these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetSort {
+    Size,
+    Caution,
+}
+
+impl TargetSort {
+    pub fn next(self) -> TargetSort {
+        match self {
+            TargetSort::Size => TargetSort::Caution,
+            TargetSort::Caution => TargetSort::Size,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TargetSort::Size => "size",
+            TargetSort::Caution => "caution level",
+        }
+    }
+}
 
 // ---- session log persistence ----
 
