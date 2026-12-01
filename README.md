@@ -16,7 +16,7 @@ Silt is a free, open-source storage cleaner that lives in your terminal. It's a 
 
 ## Install
 
-One command, any Linux distro (x86_64 or aarch64), no dependencies:
+One command, any Linux distro (x86_64 or aarch64), no dependencies, latest release:
 
 ```bash
 curl -fsSL https://github.com/Rainhexer/Silt/releases/latest/download/install.sh | sh
@@ -26,7 +26,7 @@ Downloads a ~2MB static binary to `/usr/local/bin` (or `~/.local/bin` if not wri
 
 Re-run the same command to update to the latest release.
 
-### From source
+### From source (Bleeding-Edge)
 
 ```bash
 cargo install --git https://github.com/Rainhexer/Silt
