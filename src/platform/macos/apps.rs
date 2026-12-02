@@ -369,31 +369,30 @@ fn attach_leftovers(apps: &mut [InstalledApp], home: Option<&Path>) {
         .iter()
         .map(|a| a.bundle_id.as_ref().map(|s| s.to_ascii_lowercase()))
         .collect();
-    let mut claimed: HashMap<PathBuf, usize> = HashMap::new();
+    let flat_names: Vec<String> = apps.iter().map(|a| flatten(&a.name)).collect();
+    // Rank: exact id/name matches beat name-suffix matches; among those the
+    // longest matching bundle id wins.
+    let mut claimed: HashMap<PathBuf, (usize, usize)> = HashMap::new();
     for (i, app) in apps.iter().enumerate() {
         if app.protected.is_some() {
             continue;
         }
         for (spec, entries) in &listings {
             for (name, path) in entries {
-                if !entry_matches(name, ids[i].as_deref(), &app.name, *spec) {
+                let rank = if entry_matches(name, ids[i].as_deref(), &app.name, *spec) {
+                    1000 + ids[i].as_ref().map_or(0, String::len)
+                } else if flat_name_matches(name, &flat_names[i]) {
+                    1
+                } else {
                     continue;
-                }
-                // Prefer the app with the longest matching bundle id.
-                let better = match claimed.get(path) {
-                    None => true,
-                    Some(&j) => {
-                        let len = |k: usize| ids[k].as_ref().map_or(0, String::len);
-                        len(i) > len(j)
-                    }
                 };
-                if better {
-                    claimed.insert(path.clone(), i);
+                if claimed.get(path).is_none_or(|&(_, r)| rank > r) {
+                    claimed.insert(path.clone(), (i, rank));
                 }
             }
         }
     }
-    let mut paths: Vec<(PathBuf, usize)> = claimed.into_iter().collect();
+    let mut paths: Vec<(PathBuf, usize)> = claimed.into_iter().map(|(p, (i, _))| (p, i)).collect();
     paths.sort();
     for (path, i) in paths {
         if safe_leftover(&path) {
@@ -428,6 +427,33 @@ fn entry_matches(entry: &str, id: Option<&str>, app_name: &str, spec: SearchDir)
         }
     }
     spec.by_name && app_name.chars().count() >= 3 && stem.eq_ignore_ascii_case(app_name)
+}
+
+/// Lowercase letters and digits only.
+fn flatten(s: &str) -> String {
+    s.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase()
+}
+
+/// Id-style entries named after the app but not its bundle id, e.g. a game
+/// whose Info.plist id differs from its data folder
+/// (`com.MassiveMonster.CultOfTheLamb` for "Cult of the Lamb"). The entry must
+/// look like a reverse-DNS name ending in the app name; long names only.
+fn flat_name_matches(entry: &str, flat_app: &str) -> bool {
+    if flat_app.len() < 8 {
+        return false;
+    }
+    let mut stem = entry;
+    for suf in SUFFIXES {
+        if let Some(s) = stem.strip_suffix(suf) {
+            stem = s;
+            break;
+        }
+    }
+    let lc = stem.to_ascii_lowercase();
+    if lc.starts_with("com.apple.") || lc.matches('.').count() < 2 {
+        return false;
+    }
+    flatten(&lc).ends_with(flat_app)
 }
 
 /// Last line of defence: only direct children of a known Library folder,
@@ -538,6 +564,17 @@ mod tests {
         let id = Some("com.vendor");
         assert!(entry_matches("com.vendor.plist", id, "Vendor", PLAIN));
         assert!(!entry_matches("com.vendor.other.plist", id, "Vendor", PLAIN));
+    }
+
+    #[test]
+    fn name_suffix_matches_mismatched_bundle_id() {
+        let flat = flatten("Cult of the Lamb");
+        assert!(flat_name_matches("com.MassiveMonster.CultOfTheLamb", &flat));
+        assert!(flat_name_matches("com.MassiveMonster.CultOfTheLamb.plist", &flat));
+        assert!(!flat_name_matches("com.apple.CultOfTheLamb", &flat));
+        assert!(!flat_name_matches("CultOfTheLamb", &flat));
+        assert!(!flat_name_matches("com.x.Lamb", &flat));
+        assert!(!flat_name_matches("com.vendor.Notion", &flatten("Notion")));
     }
 
     #[test]
