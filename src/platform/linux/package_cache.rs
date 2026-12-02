@@ -62,7 +62,7 @@ pub fn detect(profile: &LinuxDetails) -> Vec<CleanupTarget> {
                         category: Category::PackageManager,
                         risk: RiskTier::Moderate,
                         paths: Vec::new(),
-                        size_bytes: None,
+                        size_bytes: pacman_installed_size(&orphans),
                         action: CleanupAction::RunCommand {
                             cmd: "pacman".into(),
                             args,
@@ -230,6 +230,36 @@ fn package_name_version(file: &str) -> Option<String> {
     // The last dash-separated component is the architecture.
     let (name_version, _arch) = stem.rsplit_once('-')?;
     Some(name_version.to_string())
+}
+
+/// Sum of "Installed Size" from `pacman -Qi` for the given packages.
+fn pacman_installed_size(pkgs: &[String]) -> Option<u64> {
+    let output = std::process::Command::new("pacman")
+        .arg("-Qi")
+        .args(pkgs)
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut total = 0f64;
+    let mut found = false;
+    for line in text.lines() {
+        if !line.starts_with("Installed Size") {
+            continue;
+        }
+        let val = line.split(':').nth(1)?.trim();
+        let mut it = val.split_whitespace();
+        let num: f64 = it.next()?.replace(',', ".").parse().ok()?;
+        let mult = match it.next()? {
+            "B" => 1.0,
+            "KiB" => 1024.0,
+            "MiB" => 1024.0 * 1024.0,
+            "GiB" => 1024.0 * 1024.0 * 1024.0,
+            _ => return None,
+        };
+        total += num * mult;
+        found = true;
+    }
+    found.then_some(total as u64)
 }
 
 /// `pacman -Qdtq` — orphaned packages, one per line. None if pacman missing

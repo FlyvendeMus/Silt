@@ -23,6 +23,8 @@ pub struct ScanConfig {
     /// Walk into cloud/network mounts (rclone, sshfs, NFS, …). Off by
     /// default: sizing a FUSE cloud mount can download every file in it.
     pub include_remote_mounts: bool,
+    /// Worker threads for the parallel walker. 0 = auto (2× cores, 4–32).
+    pub threads: usize,
 }
 
 impl Default for ScanConfig {
@@ -32,6 +34,7 @@ impl Default for ScanConfig {
             exclude_paths: crate::platform::default_scan_excludes(),
             follow_symlinks: false,
             include_remote_mounts: false,
+            threads: 0,
         }
     }
 }

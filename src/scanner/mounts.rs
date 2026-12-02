@@ -75,6 +75,10 @@ pub struct MountInfo {
     pub total_bytes: u64,
     pub available_bytes: u64,
     pub used_bytes: u64,
+    /// Other mount points backed by the same device (e.g. btrfs subvolumes
+    /// like /home or /var/log). They all report the same pool-wide
+    /// capacity, so they are folded into one entry instead of repeating it.
+    pub aliases: Vec<PathBuf>,
 }
 
 impl MountInfo {
@@ -122,11 +126,31 @@ pub fn list_mounts() -> Vec<MountInfo> {
                 total_bytes: total,
                 available_bytes: available,
                 used_bytes: total.saturating_sub(available),
+                aliases: Vec::new(),
             })
         })
         .collect();
 
     mounts.sort_by(|a, b| a.mount_point.cmp(&b.mount_point));
     mounts.dedup_by(|a, b| a.mount_point == b.mount_point);
-    mounts
+
+    // Fold local mounts sharing a device (btrfs subvolumes, bind mounts):
+    // statvfs reports the whole pool for each, so separate rows would show
+    // identical, misleading numbers. Sorted order keeps the shortest path
+    // (usually `/`) as the representative.
+    let mut folded: Vec<MountInfo> = Vec::with_capacity(mounts.len());
+    for m in mounts {
+        if m.kind == MountKind::Local {
+            if let Some(rep) = folded.iter_mut().find(|r| {
+                r.kind == MountKind::Local
+                    && r.device == m.device
+                    && r.total_bytes == m.total_bytes
+            }) {
+                rep.aliases.push(m.mount_point);
+                continue;
+            }
+        }
+        folded.push(m);
+    }
+    folded
 }

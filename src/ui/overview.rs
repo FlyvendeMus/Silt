@@ -79,6 +79,14 @@ fn render_mounts(frame: &mut Frame, app: &App, area: Rect) {
                 }
             }
             spans.push(Span::styled(format!("  {}", m.fs_type), Style::default().fg(t.faint)));
+            if !m.aliases.is_empty() {
+                let names: Vec<String> =
+                    m.aliases.iter().map(|a| a.display().to_string()).collect();
+                spans.push(Span::styled(
+                    format!("  shared with {}", names.join(", ")),
+                    Style::default().fg(t.faint),
+                ));
+            }
             ListItem::new(Line::from(spans))
         })
         .collect();
@@ -109,7 +117,7 @@ fn render_scan(frame: &mut Frame, app: &App, area: Rect) {
         return;
     };
 
-    let scanning = app.scan_state == ScanState::Running;
+    let scanning = app.scan_state == ScanState::Running && !level.complete;
     let title = if scanning {
         format!(
             "{} — {} {} sifting… {} entries",

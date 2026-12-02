@@ -1,8 +1,9 @@
 //! Central application state and the TUI event loop.
 
-use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -14,7 +15,7 @@ use crate::config::Config;
 use crate::platform::SystemProfile;
 use crate::packages::{list_installed, Package, PkgSort};
 use crate::scanner::mounts::{list_mounts, MountInfo};
-use crate::scanner::{start_scan, ScanEntry, ScanEvent, ScanHandle};
+use crate::scanner::{rescan, start_scan, tree, DirNode, ScanEntry, ScanEvent, ScanHandle, ScanOptions};
 use crate::targets::{build_registry, Category, CleanupTarget, RiskTier};
 use crate::ui;
 use crate::ui::theme::{self, Theme};
@@ -107,6 +108,11 @@ pub struct ScanLevel {
     /// False while scanning, or if the user drilled away before the scan
     /// finished (the level then holds partial results).
     pub complete: bool,
+    /// The scanned tree node behind this level; entries are read from it
+    /// live, so viewing a level never touches the disk.
+    node: Option<Arc<DirNode>>,
+    /// `node.version()` the entries were last built from.
+    seen_version: u64,
 }
 
 /// A folder or file the user flagged in the Directories tab for bulk deletion.
@@ -144,16 +150,22 @@ pub struct App {
     pub scan_stack: Vec<ScanLevel>,
     pub scan_state: ScanState,
     pub entries_visited: u64,
-    scan_handle: Option<ScanHandle>,
-    /// Completed scans keyed by directory, so drilling back into a folder
-    /// serves instantly instead of re-walking it. Invalidated by `r` (per
-    /// dir) and after any cleanup (sizes changed).
-    scan_cache: HashMap<PathBuf, (Vec<ScanEntry>, u64)>,
+    /// Walks in progress: the initial scan and any in-place rescans.
+    scans: Vec<ScanHandle>,
+    /// Root of the scanned tree. Every drill-down level is a node of it, so
+    /// navigating never rescans anything.
+    scan_tree: Option<Arc<DirNode>>,
+    /// Paths changed by cleanup, patched into the tree once no walk is
+    /// running.
+    dirty_paths: Vec<PathBuf>,
+    /// Paths the running cleanup may change.
+    cleanup_touched: Vec<PathBuf>,
 
     // Cleanup targets.
     pub targets: Vec<CleanupTarget>,
     pub selected: HashSet<String>,
     pub target_cursor: usize,
+    pub target_sort: TargetSort,
     sizing_rx: Option<Receiver<(String, u64)>>,
 
     // Plan / confirm / execution. One confirm dialog covers every selection
@@ -238,11 +250,14 @@ impl App {
             scan_stack: Vec::new(),
             scan_state: ScanState::Idle,
             entries_visited: 0,
-            scan_handle: None,
-            scan_cache: HashMap::new(),
+            scans: Vec::new(),
+            scan_tree: None,
+            dirty_paths: Vec::new(),
+            cleanup_touched: Vec::new(),
             targets,
             selected: HashSet::new(),
             target_cursor: 0,
+            target_sort: TargetSort::Size,
             sizing_rx: None,
             confirm_pending: false,
             pending_root_auth: false,
@@ -350,7 +365,7 @@ impl App {
             }
 
             if self.should_quit {
-                if let Some(handle) = &self.scan_handle {
+                for handle in &self.scans {
                     handle.cancel();
                 }
                 self.save_log();
@@ -397,126 +412,212 @@ impl App {
 
     // ---- scanning ----
 
+    fn scan_options(&self, root: &Path) -> ScanOptions {
+        // Remote (cloud/network) mounts are never walked: sizing a FUSE
+        // cloud mount forces every file to download. Exception: scanning the
+        // mount point itself (explicit user choice).
+        let mut exclude = self.config.scan.exclude_paths.clone();
+        if !self.config.scan.include_remote_mounts {
+            exclude.extend(
+                self.mounts
+                    .iter()
+                    .filter(|m| m.is_remote() && m.mount_point != root)
+                    .map(|m| m.mount_point.clone()),
+            );
+        }
+        ScanOptions { exclude, follow_symlinks: self.config.scan.follow_symlinks }
+    }
+
+    /// Remote mounts directly inside `dir`, shown as entries but never
+    /// walked. The mount reports its remote usage, so surface that instead.
+    fn remote_seed(&self, dir: &Path) -> Vec<ScanEntry> {
+        if self.config.scan.include_remote_mounts {
+            return Vec::new();
+        }
+        self.mounts
+            .iter()
+            .filter(|m| m.is_remote() && m.mount_point.parent() == Some(dir))
+            .map(|m| ScanEntry {
+                path: m.mount_point.clone(),
+                size: m.used_bytes,
+                is_dir: true,
+                remote: true,
+                node: None,
+            })
+            .collect()
+    }
+
+    /// Scan `root` into a fresh tree and show it as the only level.
     fn begin_scan(&mut self, root: PathBuf) {
-        if let Some(handle) = &self.scan_handle {
+        for handle in self.scans.drain(..) {
             handle.cancel();
         }
-        // Serve a previously completed scan without re-walking the tree.
-        if let Some((entries, total)) = self.scan_cache.get(&root) {
-            let total = *total;
-            self.scan_stack.push(ScanLevel {
-                root: root.clone(),
-                entries: entries.clone(),
-                total_size: total,
-                cursor: 0,
-                complete: true,
-            });
-            self.scan_handle = None;
-            self.scan_state = ScanState::Done;
-            self.set_status(
-                StatusKind::Success,
-                format!(
-                    "Settled: {} holds {}. (cached — r rescans)",
-                    root.display(),
-                    crate::ui::human(total)
-                ),
-            );
-            return;
-        }
-        // Remote (cloud/network) mounts are shown as entries but never
-        // walked: sizing a FUSE cloud mount forces every file to download.
-        // The mount itself reports its remote usage, so surface that instead.
-        // Exception: scanning the mount point itself (explicit user choice).
-        let mut exclude = self.config.scan.exclude_paths.clone();
-        let mut seed: Vec<ScanEntry> = Vec::new();
-        if !self.config.scan.include_remote_mounts {
-            for m in self.mounts.iter().filter(|m| m.is_remote()) {
-                if m.mount_point != root {
-                    exclude.push(m.mount_point.clone());
-                }
-                if m.mount_point.parent() == Some(root.as_path()) {
-                    seed.push(ScanEntry {
-                        path: m.mount_point.clone(),
-                        size: m.used_bytes,
-                        is_dir: true,
-                        remote: true,
-                    });
-                }
-            }
-        }
-        self.scan_stack.push(ScanLevel {
-            root: root.clone(),
-            entries: seed,
-            total_size: 0,
-            cursor: 0,
-            complete: false,
-        });
+        let handle = start_scan(root.clone(), self.scan_options(&root));
+        self.scan_tree = Some(Arc::clone(&handle.node));
+        self.scan_stack.clear();
+        self.push_node_level(Arc::clone(&handle.node));
+        self.scans.push(handle);
         self.entries_visited = 0;
         self.scan_state = ScanState::Running;
         self.set_status(StatusKind::Busy, format!("Sifting through {}…", root.display()));
-        self.scan_handle = Some(start_scan(
-            root,
-            exclude,
-            self.config.scan.follow_symlinks,
-        ));
+    }
+
+    /// Show a node of the scanned tree as a new drill-down level. Instant:
+    /// the node is read live, finished or still being walked.
+    fn push_node_level(&mut self, node: Arc<DirNode>) {
+        self.scan_stack.push(ScanLevel {
+            root: node.path().to_path_buf(),
+            entries: Vec::new(),
+            total_size: node.size(),
+            cursor: 0,
+            complete: node.is_complete(),
+            node: Some(node),
+            seen_version: u64::MAX,
+        });
+        self.sync_level();
+    }
+
+    /// Walk `node` again in place; parent levels pick up the new size.
+    fn start_rescan(&mut self, node: Arc<DirNode>) {
+        let Some(tree_root) = self.scan_tree.as_ref().map(|n| n.path().to_path_buf()) else {
+            return;
+        };
+        let opts = self.scan_options(&tree_root);
+        self.scans.push(rescan(&node, opts));
+        self.scan_state = ScanState::Running;
+    }
+
+    /// Refresh the visible level from its tree node: rebuild the entry list
+    /// when the directory's listing changed, otherwise pick up live size
+    /// changes. The cursor stays on the same entry across re-sorts.
+    fn sync_level(&mut self) {
+        let Some((node, dir, seen)) = self
+            .scan_stack
+            .last()
+            .and_then(|l| Some((l.node.clone()?, l.root.clone(), l.seen_version)))
+        else {
+            return;
+        };
+        let version = node.version();
+        let rebuild = version != seen;
+        let seed = if rebuild { self.remote_seed(&dir) } else { Vec::new() };
+        let Some(level) = self.scan_stack.last_mut() else { return };
+        level.total_size = node.size();
+        level.complete = node.is_complete();
+        let mut changed = false;
+        if rebuild {
+            let mut entries = seed;
+            entries.extend(node.snapshot());
+            level.entries = entries;
+            level.seen_version = version;
+            changed = true;
+        } else {
+            for e in &mut level.entries {
+                if let Some(n) = &e.node {
+                    let size = n.size();
+                    if size != e.size {
+                        e.size = size;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            let at = level.entries.get(level.cursor).map(|e| e.path.clone());
+            level
+                .entries
+                .sort_unstable_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path)));
+            let pos = at.and_then(|p| level.entries.iter().position(|e| e.path == p));
+            level.cursor = pos
+                .unwrap_or(level.cursor)
+                .min(level.entries.len().saturating_sub(1));
+        }
+    }
+
+    /// Patch cleanup changes into the scanned tree: deleted entries are
+    /// dropped (sizes subtracted up the chain), folders that still exist are
+    /// re-walked in place. Nothing else is touched.
+    fn apply_dirty_paths(&mut self) {
+        let mut paths = std::mem::take(&mut self.dirty_paths);
+        let Some(tree_root) = self.scan_tree.clone() else { return };
+        // Sorted, an ancestor precedes its descendants; a re-walked or
+        // removed folder covers everything inside it.
+        paths.sort();
+        paths.dedup();
+        let mut kept: Vec<PathBuf> = Vec::new();
+        for p in paths {
+            if !kept.iter().any(|k| p.starts_with(k)) {
+                kept.push(p);
+            }
+        }
+        let mut rescans: Vec<Arc<DirNode>> = Vec::new();
+        for p in &kept {
+            if let tree::Invalidation::Rescan(node) = tree::invalidate(&tree_root, p) {
+                rescans.push(node);
+            }
+        }
+        // Levels inside a removed or re-walked folder point at stale nodes:
+        // step back out to the nearest level that is still current.
+        if let Some(cut) = self.scan_stack.iter().skip(1).position(|l| {
+            !l.root.exists()
+                || rescans.iter().any(|n| l.root.starts_with(n.path()) && l.root != n.path())
+        }) {
+            self.scan_stack.truncate(cut + 1);
+        }
+        for node in rescans {
+            self.start_rescan(node);
+        }
+        self.sync_level();
     }
 
     fn drain_channels(&mut self) {
-        // Scan events.
-        if let Some(handle) = &self.scan_handle {
-            let mut done = false;
+        // Scan events. Sizes and listings are read straight from the tree in
+        // `sync_level`; the channels only carry warnings and completion.
+        if !self.scans.is_empty() {
+            self.entries_visited = self.scans.iter().map(|h| h.entries_visited()).sum();
             let mut warnings: Vec<String> = Vec::new();
-            while let Ok(event) = handle.receiver.try_recv() {
-                match event {
-                    ScanEvent::DirScanned { path, size, is_dir } => {
-                        if let Some(level) = self.scan_stack.last_mut() {
-                            level.entries.push(ScanEntry { path, size, is_dir, remote: false });
-                            level.entries.sort_by_key(|e| std::cmp::Reverse(e.size));
-                            level.total_size += size;
-                        }
+            let mut finished = false;
+            self.scans.retain(|h| {
+                let mut done = false;
+                while let Ok(event) = h.receiver.try_recv() {
+                    match event {
+                        ScanEvent::Warning(w) => warnings.push(w),
+                        ScanEvent::Done => done = true,
                     }
-                    ScanEvent::Progress { entries_visited } => {
-                        self.entries_visited = entries_visited;
-                    }
-                    ScanEvent::Done { total_size } => {
-                        let cache_entry = if let Some(level) = self.scan_stack.last_mut() {
-                            level.total_size = total_size;
-                            level.complete = true;
-                            Some((level.root.clone(), level.entries.clone()))
-                        } else {
-                            None
-                        };
-                        if let Some((root, entries)) = cache_entry {
-                            self.scan_cache.insert(root, (entries, total_size));
-                        }
-                        done = true;
-                    }
-                    ScanEvent::Warning(w) => warnings.push(w),
                 }
-            }
+                finished |= done;
+                !done
+            });
             // Keep only a few warnings in the log; permission noise is common.
             for w in warnings.into_iter().take(3) {
                 self.push_log(format!("scan: {w}"));
             }
-            if done {
+            if finished && self.scans.is_empty() {
                 self.scan_state = ScanState::Done;
-                self.scan_handle = None;
-                if let Some(level) = self.scan_stack.last() {
-                    self.set_status(
-                        StatusKind::Success,
-                        format!(
-                            "Settled: {} holds {}.",
-                            level.root.display(),
-                            crate::ui::human(level.total_size)
-                        ),
-                    );
+                if !self.dirty_paths.is_empty() {
+                    self.apply_dirty_paths();
+                }
+                if self.scans.is_empty() {
+                    self.sync_level();
+                    if let Some(level) = self.scan_stack.last() {
+                        self.set_status(
+                            StatusKind::Success,
+                            format!(
+                                "Settled: {} holds {}.",
+                                level.root.display(),
+                                crate::ui::human(level.total_size)
+                            ),
+                        );
+                    }
                 }
             }
         }
+        self.sync_level();
 
         // Target sizing results.
         if let Some(rx) = &self.sizing_rx {
             let mut finished = false;
+            let mut resort = false;
             while let Ok(msg) = rx.try_recv() {
                 let (id, size) = msg;
                 if id == "\0done" {
@@ -525,7 +626,11 @@ impl App {
                 }
                 if let Some(t) = self.targets.iter_mut().find(|t| t.id == id) {
                     t.size_bytes = Some(size);
+                    resort = true;
                 }
+            }
+            if resort {
+                self.sort_targets();
             }
             if finished {
                 self.sizing_rx = None;
@@ -664,15 +769,15 @@ impl App {
                 }
             }
             if all_done {
+                self.sort_targets();
                 self.cleanup_running = false;
                 self.cleanup_rx = None;
-                // Deletions changed on-disk sizes; drop cached scans so the
-                // Directories tab re-walks fresh, and prune any now-gone entries from
-                // the level on screen so marked deletions vanish immediately.
-                self.scan_cache.clear();
-                if let Some(level) = self.scan_stack.last_mut() {
-                    level.entries.retain(|e| e.path.exists());
-                    level.cursor = level.cursor.min(level.entries.len().saturating_sub(1));
+                // Deletions changed on-disk sizes: patch the scanned tree
+                // (deleted entries vanish, emptied folders are re-walked in
+                // place). Deferred while a walk is still filling the tree.
+                self.dirty_paths.append(&mut self.cleanup_touched);
+                if self.scans.is_empty() {
+                    self.apply_dirty_paths();
                 }
                 let reclaimed = self.reclaimed_this_run;
                 let failures = std::mem::take(&mut self.cleanup_failures);
@@ -898,7 +1003,25 @@ impl App {
                             entry.path.display()
                         ),
                     ),
-                    Some(entry) if entry.is_dir => self.begin_scan(entry.path),
+                    // Every scanned folder is already in the tree, finished
+                    // or still filling: drilling in is instant, nothing is
+                    // re-walked and the running scan keeps going.
+                    Some(ScanEntry { node: Some(node), .. }) => {
+                        let note = if node.is_complete() { "" } else { " (still sifting)" };
+                        self.set_status(
+                            StatusKind::Info,
+                            format!(
+                                "{} holds {}{note}",
+                                node.path().display(),
+                                crate::ui::human(node.size())
+                            ),
+                        );
+                        self.push_node_level(node);
+                    }
+                    Some(entry) if entry.is_dir => self.set_status(
+                        StatusKind::Info,
+                        format!("{} wasn't scanned.", entry.path.display()),
+                    ),
                     Some(_) => {
                         self.set_status(StatusKind::Info, "That's a file — only directories open.")
                     }
@@ -907,14 +1030,14 @@ impl App {
             }
             KeyCode::Backspace | KeyCode::Left | KeyCode::Char('h')
                 if self.scan_stack.len() > 1 => {
-                    if let Some(handle) = &self.scan_handle {
-                        handle.cancel();
-                        self.scan_handle = None;
-                    }
                     self.scan_stack.pop();
-                    self.scan_state = ScanState::Done;
+                    self.sync_level();
                     if let Some(level) = self.scan_stack.last() {
-                        let note = if level.complete { "" } else { " (partial — r rescans)" };
+                        let note = if level.complete || !self.scans.is_empty() {
+                            ""
+                        } else {
+                            " (partial — r rescans)"
+                        };
                         self.set_status(
                             StatusKind::Info,
                             format!("Back in {}{note}", level.root.display()),
@@ -922,13 +1045,26 @@ impl App {
                     }
                 }
             KeyCode::Char('r') => {
-                let root = self
-                    .scan_stack
-                    .pop()
-                    .map(|l| l.root)
-                    .unwrap_or_else(|| self.config.default_root());
-                self.scan_cache.remove(&root);
-                self.begin_scan(root);
+                if !self.scans.is_empty() {
+                    self.set_status(
+                        StatusKind::Info,
+                        "Still sifting — r rescans once this scan settles.",
+                    );
+                    return;
+                }
+                match self.scan_stack.last().and_then(|l| l.node.clone()) {
+                    // Re-walk just this folder, in place: parent levels
+                    // pick up the new size, siblings stay as they are.
+                    Some(node) => {
+                        self.set_status(
+                            StatusKind::Busy,
+                            format!("Re-sifting {}…", node.path().display()),
+                        );
+                        self.start_rescan(node);
+                        self.sync_level();
+                    }
+                    None => self.begin_scan(self.config.default_root()),
+                }
             }
             _ => {}
         }
@@ -1090,6 +1226,14 @@ impl App {
             KeyCode::Up | KeyCode::Char('k') => {
                 self.target_cursor = self.target_cursor.saturating_sub(1);
             }
+            KeyCode::Char('s') => {
+                self.target_sort = self.target_sort.next();
+                self.sort_targets();
+                self.set_status(
+                    StatusKind::Info,
+                    format!("Sorted by {}.", self.target_sort.label()),
+                );
+            }
             KeyCode::Char(' ') => {
                 if let Some(t) = self.targets.get(self.target_cursor) {
                     let id = t.id.clone();
@@ -1192,6 +1336,30 @@ impl App {
         }
         self.pkg_view = view;
         self.pkg_cursor = self.pkg_cursor.min(self.pkg_view.len().saturating_sub(1));
+    }
+
+    /// Re-sort `targets` per `target_sort`, keeping the cursor on the same
+    /// target. Unsized targets sink to the bottom of the size order.
+    pub fn sort_targets(&mut self) {
+        let cursor_id = self.targets.get(self.target_cursor).map(|t| t.id.clone());
+        let size = |t: &CleanupTarget| std::cmp::Reverse(t.size_bytes);
+        match self.target_sort {
+            TargetSort::Size => self.targets.sort_by_key(size),
+            // Safest first, biggest first within a tier.
+            TargetSort::Caution => self.targets.sort_by_key(|t| {
+                let rank = match t.risk {
+                    RiskTier::Safe => 0,
+                    RiskTier::Moderate => 1,
+                    RiskTier::Caution => 2,
+                };
+                (rank, size(t))
+            }),
+        }
+        if let Some(id) = cursor_id {
+            if let Some(pos) = self.targets.iter().position(|t| t.id == id) {
+                self.target_cursor = pos;
+            }
+        }
     }
 
     /// Package under the Packages-tab cursor, honoring filter + sort.
@@ -1718,6 +1886,21 @@ impl App {
         let apps: Vec<InstalledApp> = self.marked_apps().into_iter().cloned().collect();
         self.app_marked.clear();
 
+        // Everything this run may change on disk, so the Directories tree
+        // can be patched (not rescanned wholesale) once it finishes.
+        let mut touched: Vec<PathBuf> = marks.iter().map(|m| m.path.clone()).collect();
+        touched.extend(targets.iter().flat_map(|t| t.paths.iter().cloned()));
+        if !pkgs.is_empty() {
+            touched.extend(pkgs.iter().flat_map(|p| p.leftover_dirs()));
+            touched.extend(
+                ["/usr", "/opt", "/var/lib/flatpak", "/var/lib/snapd"].map(PathBuf::from),
+            );
+            if let Some(home) = dirs::home_dir() {
+                touched.push(home.join(".local/share/flatpak"));
+            }
+        }
+        self.cleanup_touched = touched;
+
         let (tx, rx) = std::sync::mpsc::channel();
         self.cleanup_rx = Some(rx);
         self.cleanup_running = true;
@@ -2028,6 +2211,29 @@ fn uninstall_apps_worker(tx: &Sender<CleanupMsg>, apps: Vec<InstalledApp>, inter
 }
 
 use crate::targets::path_needs_root;
+
+/// Sort order for the Targets tab. `s` cycles through these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetSort {
+    Size,
+    Caution,
+}
+
+impl TargetSort {
+    pub fn next(self) -> TargetSort {
+        match self {
+            TargetSort::Size => TargetSort::Caution,
+            TargetSort::Caution => TargetSort::Size,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TargetSort::Size => "size",
+            TargetSort::Caution => "caution level",
+        }
+    }
+}
 
 // ---- session log persistence ----
 

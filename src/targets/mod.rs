@@ -326,6 +326,14 @@ fn remove_path(path: &Path, interactive_sudo: bool) -> Removal {
             if path.symlink_metadata().is_err() {
                 return Removal::Removed;
             }
+            // Read-only directories we own (makepkg's `pkg/` is 0555, Go's
+            // module cache too) block unlinking their children. Restore
+            // write permission and retry before reaching for sudo.
+            if is_dir && make_tree_writable(path) {
+                if std::fs::remove_dir_all(path).is_ok() || path.symlink_metadata().is_err() {
+                    return Removal::Removed;
+                }
+            }
             if is_root() {
                 return Removal::Failed(anyhow::anyhow!("{e}"));
             }
@@ -335,6 +343,31 @@ fn remove_path(path: &Path, interactive_sudo: bool) -> Removal {
             }
         }
     }
+}
+
+/// Add owner-write (and search) permission to every directory under `root`
+/// that we own, without following symlinks. Returns true if anything changed.
+fn make_tree_writable(root: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let mut changed = false;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(meta) = dir.symlink_metadata() else { continue };
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        let mode = meta.permissions().mode();
+        if mode & 0o700 != 0o700 {
+            let fixed = std::fs::Permissions::from_mode(mode | 0o700);
+            if std::fs::set_permissions(&dir, fixed).is_ok() {
+                changed = true;
+            }
+        }
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            stack.extend(rd.flatten().map(|e| e.path()));
+        }
+    }
+    changed
 }
 
 /// Remove one hand-picked path (the Directories tab's mark-and-delete flow),
@@ -526,6 +559,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn removes_read_only_directories_without_sudo() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = scratch("readonly");
+        let pkg = base.join("yay/pkg/inner");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(pkg.join("f"), b"x").unwrap();
+        for d in [&pkg, &base.join("yay/pkg")] {
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        // interactive_sudo=false => `sudo -n`, which must not be needed.
+        assert!(matches!(remove_path(&base.join("yay"), false), Removal::Removed));
+        assert!(!base.join("yay").exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     fn target(action: CleanupAction) -> CleanupTarget {

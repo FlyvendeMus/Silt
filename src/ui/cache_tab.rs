@@ -36,12 +36,13 @@ fn render_list(frame: &mut Frame, app: &App, area: Rect) {
         .filter_map(|tg| tg.size_bytes)
         .sum();
     let title = if app.selected.is_empty() {
-        "Cleanup targets — nothing picked yet".to_string()
+        format!("Cleanup targets — sorted by {}", app.target_sort.label())
     } else {
         format!(
-            "Cleanup targets — {} picked, ~{} to reclaim",
+            "Cleanup targets — {} picked, ~{} to reclaim · by {}",
             app.selected.len(),
-            human(selected_total)
+            human(selected_total),
+            app.target_sort.label()
         )
     };
     let block = titled_block(t, &title);
@@ -73,10 +74,15 @@ fn render_list(frame: &mut Frame, app: &App, area: Rect) {
             let cursor_here = i == app.target_cursor;
 
             let checkbox = if checked { "[■]" } else { "[ ]" };
-            let size = tg
-                .size_bytes
-                .map(human)
-                .unwrap_or_else(|| format!("{} sizing", spinner(app)));
+            // Command-only targets (no paths) are never sized in the
+            // background, so don't pretend they're about to be.
+            let size = tg.size_bytes.map(human).unwrap_or_else(|| {
+                if tg.paths.is_empty() {
+                    "size unknown".to_string()
+                } else {
+                    format!("{} sizing", spinner(app))
+                }
+            });
 
             let label_style = if cursor_here {
                 Style::default()
