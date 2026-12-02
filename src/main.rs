@@ -1,9 +1,10 @@
-//! Silt — terminal-native Linux storage cleaner.
+//! Silt — terminal-native storage cleaner for Linux and macOS.
 
 mod app;
+mod apps;
 mod config;
-mod distro;
 mod packages;
+mod platform;
 mod scanner;
 mod selection;
 mod targets;
@@ -17,14 +18,14 @@ use serde_json::json;
 
 use crate::app::App;
 use crate::config::Config;
-use crate::distro::SystemProfile;
+use crate::platform::SystemProfile;
 use crate::targets::{build_registry, RiskTier};
 
 #[derive(Parser, Debug)]
 #[command(
     name = "silt",
     version,
-    about = "Terminal-native Linux storage cleaner: scan, visualize, clean."
+    about = "Terminal-native storage cleaner for Linux and macOS: scan, visualize, clean."
 )]
 struct Cli {
     /// Output scan results and target sizes as JSON (headless, no TUI).
@@ -98,7 +99,7 @@ fn main() -> Result<()> {
     result
 }
 
-/// Persist headless session logs to `~/.local/share/silt/logs/`.
+/// Persist headless session logs to `<data dir>/silt/logs/`.
 fn save_headless_log(lines: &[String]) {
     let Some(dir) = dirs::data_dir().map(|d| d.join("silt").join("logs")) else {
         return;

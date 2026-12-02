@@ -11,18 +11,18 @@ Silt is a free, open-source storage cleaner that lives in your terminal. It's a 
 
 - **Fast and tiny.** One Rust binary, instant startup, no daemon, no GUI toolkit.
 - **Safe by design.** A fixed target registry is the only source of deletable paths, risk tiers separate Safe from Caution, and Silt never runs as root.
-- **Distro-aware.** Purges package manager caches (pacman, apt, etc.), Flatpak, containers, logs and user caches the right way.
+- **Platform-aware.** On Linux it purges pacman/apt/dnf/zypper caches, the systemd journal and Flatpak; on macOS it handles Homebrew, Xcode DerivedData, simulators and `~/Library` caches. Containers and user caches the right way on both.
 - **Yours to keep.** With an MIT license you can modify, share, tweak and contribute to making the best storage cleaner there is.
 
 ## Install (latest release)
 
-One command, any Linux distro (x86_64 or aarch64), no dependencies:
+One command on **Linux** (any distro) or **macOS** (Intel or Apple Silicon), no dependencies:
 
 ```bash
 curl -fsSL https://github.com/Rainhexer/Silt/releases/latest/download/install.sh | sh
 ```
 
-Downloads a ~2MB static binary to `/usr/local/bin` (or `~/.local/bin` if not writable) and makes `silt` available in your terminal.
+Detects your OS (Linux or macOS) and CPU (x86_64 or ARM), downloads the ~2MB binary built for exactly that platform to `/usr/local/bin` (or `~/.local/bin` if that doesn't exist or isn't writable), and makes `silt` available in your terminal. On macOS, make sure `~/.local/bin` is on your `PATH` if the installer falls back to it.
 
 Re-run the same command to update.
 
@@ -48,9 +48,21 @@ There is no dry-run mode. In the TUI, deletion happens only after an explicit
 
 Five tabs (Tab/Shift-Tab, 1-5): **Directories** (ncdu-style drill), **Targets** (curated
 targets with risk tiers), **Packages** (installed packages), **System**
-(mounts/pressure), **Log** (action log).
+(mounts/pressure), **Log** (action log). On macOS a sixth tab, **Apps**, sits
+after Packages (so keys run 1-6).
 
-Mark items with `Space` in Directories, Targets and Packages. Selections
+**Apps (macOS)** lists every `.app` in `/Applications` and `~/Applications`
+with its total footprint and when it was last opened. `s` cycles the sort
+between size, least used and name. Marking an app queues a deep uninstall: the
+bundle plus the files it left in `~/Library` and `/Library` (Application
+Support, Caches, Containers, Group Containers, Preferences, Saved State,
+HTTPStorages, WebKit, Logs, LaunchAgents/Daemons, PrivilegedHelperTools).
+Files are matched by bundle id, or by exact app name in folders where vendors
+use the name. The detail panel shows every path before you confirm. Running apps
+are asked to quit first. Apple apps are protected. Leftovers are only removed
+once the bundle itself is gone.
+
+Mark items with `Space` in Directories, Targets, Packages and Apps. Selections
 persist across tabs and are summarized in a box at the bottom. `Enter` (from
 any tab) opens one confirmation covering everything selected.
 
@@ -64,9 +76,19 @@ src/
   main.rs       CLI
   app.rs        state + event loop
   scanner/      walker + mounts
-  targets/      fixed registry (sole deletion authority)
+  targets/      fixed registry (sole deletion authority) + shared targets
+  packages/     installed-package model
   ui/           ratatui rendering
+  platform/     the only OS-specific code
+    mod.rs        `Platform` trait + shared system profile
+    unix.rs       helpers for every Unix-like OS
+    linux/        pacman/apt/dnf/zypper, journald, Flatpak, Snap
+    macos/        Homebrew, Xcode, ~/Library
 ```
+
+Everything outside `platform/` is platform-agnostic, so a fix there lands on
+every OS. Each release binary compiles in exactly one backend. Adding an OS is
+described in [docs/PLATFORMS.md](docs/PLATFORMS.md).
 
 The target registry is the only source of deletable paths. Never runs as root.
 

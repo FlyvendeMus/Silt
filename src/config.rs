@@ -1,4 +1,5 @@
-//! TOML config: `~/.config/silt/config.toml`.
+//! TOML config: `<config dir>/silt/config.toml` (`~/.config` on Linux,
+//! `~/Library/Application Support` on macOS).
 
 use std::path::PathBuf;
 
@@ -30,13 +31,7 @@ impl Default for ScanConfig {
     fn default() -> Self {
         ScanConfig {
             default_root: "/".into(),
-            exclude_paths: vec![
-                PathBuf::from("/mnt"),
-                PathBuf::from("/run/media"),
-                PathBuf::from("/proc"),
-                PathBuf::from("/sys"),
-                PathBuf::from("/dev"),
-            ],
+            exclude_paths: crate::platform::default_scan_excludes(),
             follow_symlinks: false,
             include_remote_mounts: false,
             threads: 0,

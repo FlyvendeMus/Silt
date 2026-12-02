@@ -2,9 +2,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::distro::{run_capture, SystemProfile};
-
-use super::{Category, CleanupAction, CleanupTarget, RiskTier};
+use super::LinuxDetails;
+use crate::platform::run_capture;
+use crate::targets::{Category, CleanupAction, CleanupTarget, RiskTier};
 
 /// One installed ref from `flatpak list`.
 struct Installed {
@@ -25,7 +25,7 @@ struct Meta {
     ext_points: Vec<String>,
 }
 
-pub fn detect(profile: &SystemProfile) -> Vec<CleanupTarget> {
+pub fn detect(profile: &LinuxDetails) -> Vec<CleanupTarget> {
     if !profile.has_flatpak {
         return Vec::new();
     }

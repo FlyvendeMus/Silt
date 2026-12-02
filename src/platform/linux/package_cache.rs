@@ -3,11 +3,11 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use crate::distro::{run_capture, PackageManager, SystemProfile};
+use super::{LinuxDetails, PackageManager};
+use crate::platform::run_capture;
+use crate::targets::{Category, CleanupAction, CleanupTarget, RiskTier};
 
-use super::{Category, CleanupAction, CleanupTarget, RiskTier};
-
-pub fn detect(profile: &SystemProfile) -> Vec<CleanupTarget> {
+pub fn detect(profile: &LinuxDetails) -> Vec<CleanupTarget> {
     let mut targets = Vec::new();
 
     match profile.package_manager {

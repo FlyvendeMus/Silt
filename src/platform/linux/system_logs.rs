@@ -2,12 +2,12 @@
 
 use std::path::PathBuf;
 
+use super::{InitSystem, LinuxDetails, PackageManager};
 use crate::config::Config;
-use crate::distro::{binary_exists, run_capture, InitSystem, PackageManager, SystemProfile};
+use crate::platform::{binary_exists, dir_has_entries, run_capture};
+use crate::targets::{Category, CleanupAction, CleanupTarget, RiskTier};
 
-use super::{Category, CleanupAction, CleanupTarget, RiskTier};
-
-pub fn detect(profile: &SystemProfile, config: &Config) -> Vec<CleanupTarget> {
+pub fn detect(profile: &LinuxDetails, config: &Config) -> Vec<CleanupTarget> {
     let mut targets = Vec::new();
 
     if profile.init_system == InitSystem::Systemd && binary_exists("journalctl") {
@@ -81,12 +81,6 @@ pub fn detect(profile: &SystemProfile, config: &Config) -> Vec<CleanupTarget> {
     targets
 }
 
-fn dir_has_entries(path: &PathBuf) -> bool {
-    std::fs::read_dir(path)
-        .map(|mut rd| rd.next().is_some())
-        .unwrap_or(false)
-}
-
 /// Bytes `journalctl --vacuum-time={keep_days}d` will actually free: journal
 /// files whose last write predates the cutoff. Journald only ever vacuums
 /// rotated journals, and their mtime is the age it compares against — so this
@@ -148,7 +142,7 @@ fn parse_journal_size(token: &str) -> Option<u64> {
 /// Old kernels: only implemented for pacman-less distros via package manager
 /// autoremove; on Arch, old kernels live in the package cache already. Debian
 /// keeps old kernel packages installed — flag them.
-fn old_kernels(profile: &SystemProfile) -> Option<CleanupTarget> {
+fn old_kernels(profile: &LinuxDetails) -> Option<CleanupTarget> {
     if profile.package_manager != PackageManager::Apt {
         return None;
     }

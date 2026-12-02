@@ -1,42 +1,27 @@
-//! ~/.cache breakdown: browser caches, thumbnails, and language toolchain
-//! build caches, each sized individually.
+//! User cache breakdown: browser caches, thumbnails, and language toolchain
+//! build caches, each sized individually. The cache root comes from
+//! `dirs::cache_dir()` (`~/.cache` on Linux, `~/Library/Caches` on macOS);
+//! which subdirectories are worth naming is up to the platform backend.
 
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 use super::{Category, CleanupAction, CleanupTarget, RiskTier};
-
-/// Known ~/.cache subdirectories worth calling out by name. Everything is
-/// Safe tier — caches regenerate.
-const KNOWN_CACHES: &[(&str, &str)] = &[
-    ("mozilla", "Firefox cache"),
-    ("chromium", "Chromium cache"),
-    ("google-chrome", "Chrome cache"),
-    ("BraveSoftware", "Brave cache"),
-    ("thumbnails", "Thumbnail cache"),
-    ("pip", "pip cache"),
-    ("yarn", "Yarn cache"),
-    ("pnpm", "pnpm store cache"),
-    ("go-build", "Go build cache"),
-    ("mesa_shader_cache", "Mesa shader cache"),
-    ("nvidia", "NVIDIA shader cache"),
-    ("fontconfig", "Fontconfig cache"),
-];
+use crate::platform;
 
 pub fn detect() -> Vec<CleanupTarget> {
     let mut targets = Vec::new();
     let Some(home) = dirs::home_dir() else {
         return targets;
     };
-    let cache_root = home.join(".cache");
-    if !cache_root.is_dir() {
-        return targets;
-    }
+    let known_caches = platform::known_user_caches();
+    let cache_root = dirs::cache_dir().unwrap_or_else(|| home.join(".cache"));
 
-    for (subdir, label) in KNOWN_CACHES {
+    for (subdir, label) in known_caches {
         let path = cache_root.join(subdir);
         if path.is_dir() {
             targets.push(cache_target(
-                format!("cache-{}", subdir.to_lowercase()),
+                format!("cache-{}", subdir.to_lowercase().replace(['/', ' '], "-")),
                 (*label).to_string(),
                 path,
             ));
@@ -68,33 +53,50 @@ pub fn detect() -> Vec<CleanupTarget> {
         });
     }
 
-    // Remainder of ~/.cache not covered above, as one catch-all target.
-    let known: Vec<PathBuf> = KNOWN_CACHES
+    // Remainder of the cache root not covered above, as one catch-all
+    // target. A known entry like `Google/Chrome` claims its whole top-level
+    // dir so the catch-all never overlaps a named target.
+    let known_tops: HashSet<&str> = known_caches
         .iter()
-        .map(|(s, _)| cache_root.join(s))
+        .filter_map(|(s, _)| s.split('/').next())
         .collect();
     if let Ok(entries) = std::fs::read_dir(&cache_root) {
         let others: Vec<PathBuf> = entries
             .flatten()
+            .filter(|e| {
+                let name = e.file_name();
+                let name = name.to_string_lossy();
+                !known_tops.contains(name.as_ref()) && !platform::skip_user_cache(&name)
+            })
             .map(|e| e.path())
-            .filter(|p| p.is_dir() && !known.contains(p))
+            .filter(|p| p.is_dir())
             .collect();
         if !others.is_empty() {
+            let shown = display_home(&cache_root);
             targets.push(CleanupTarget {
                 id: "cache-other".into(),
-                label: format!("Other ~/.cache dirs ({})", others.len()),
+                label: format!("Other {shown} dirs ({})", others.len()),
                 category: Category::UserCache,
                 risk: RiskTier::Moderate,
                 paths: others.clone(),
                 size_bytes: None,
                 action: CleanupAction::DeletePaths(others),
-                description: "Delete remaining ~/.cache subdirectories (apps recreate on demand)"
-                    .into(),
+                description: format!(
+                    "Delete remaining {shown} subdirectories (apps recreate on demand)"
+                ),
             });
         }
     }
 
     targets
+}
+
+/// `/home/me/.cache` → `~/.cache`, for labels.
+fn display_home(path: &Path) -> String {
+    match dirs::home_dir().and_then(|h| path.strip_prefix(h).ok().map(PathBuf::from)) {
+        Some(rel) => format!("~/{}", rel.display()),
+        None => path.display().to_string(),
+    }
 }
 
 fn cache_target(id: String, label: String, path: PathBuf) -> CleanupTarget {

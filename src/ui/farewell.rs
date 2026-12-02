@@ -11,10 +11,13 @@ use crate::app::App;
 use crate::targets::Category;
 use crate::ui::{human, VERSION};
 
-const CATEGORY_ORDER: [Category; 7] = [
+const CATEGORY_ORDER: [Category; 10] = [
     Category::PackageManager,
     Category::Packages,
+    Category::Apps,
     Category::UserCache,
+    Category::DevTools,
+    Category::Leftovers,
     Category::SystemLogs,
     Category::Containers,
     Category::Trash,
