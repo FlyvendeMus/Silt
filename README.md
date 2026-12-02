@@ -14,9 +14,9 @@ Silt is a free, open-source storage cleaner that lives in your terminal. It's a 
 - **Distro-aware.** Purges package manager caches (pacman, apt, etc.), Flatpak, containers, logs and user caches the right way.
 - **Yours to keep.** With an MIT license you can modify, share, tweak and contribute to making the best storage cleaner there is.
 
-## Install
+## Install (latest release)
 
-One command, any Linux distro (x86_64 or aarch64), no dependencies, latest release:
+One command, any Linux distro (x86_64 or aarch64), no dependencies:
 
 ```bash
 curl -fsSL https://github.com/Rainhexer/Silt/releases/latest/download/install.sh | sh
@@ -24,7 +24,7 @@ curl -fsSL https://github.com/Rainhexer/Silt/releases/latest/download/install.sh
 
 Downloads a ~2MB static binary to `/usr/local/bin` (or `~/.local/bin` if not writable) and makes `silt` available in your terminal.
 
-Re-run the same command to update to the latest release.
+Re-run the same command to update.
 
 ### From source (Bleeding-Edge)
 
