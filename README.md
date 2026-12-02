@@ -14,17 +14,17 @@ Silt is a free, open-source storage cleaner that lives in your terminal. It's a 
 - **Platform-aware.** On Linux it purges pacman/apt/dnf/zypper caches, the systemd journal and Flatpak; on macOS it handles Homebrew, Xcode DerivedData, simulators and `~/Library` caches. Containers and user caches the right way on both.
 - **Yours to keep.** With an MIT license you can modify, share, tweak and contribute to making the best storage cleaner there is.
 
-## Install
+## Install (latest release)
 
-One command on Linux (any distro) or macOS, x86_64 or ARM, no dependencies, latest release:
+One command on **Linux** (any distro) or **macOS** (Intel or Apple Silicon), no dependencies:
 
 ```bash
 curl -fsSL https://github.com/Rainhexer/Silt/releases/latest/download/install.sh | sh
 ```
 
-Detects your OS and CPU, downloads the ~2MB binary built for exactly that platform to `/usr/local/bin` (or `~/.local/bin` if not writable), and makes `silt` available in your terminal.
+Detects your OS (Linux or macOS) and CPU (x86_64 or ARM), downloads the ~2MB binary built for exactly that platform to `/usr/local/bin` (or `~/.local/bin` if that doesn't exist or isn't writable), and makes `silt` available in your terminal. On macOS, make sure `~/.local/bin` is on your `PATH` if the installer falls back to it.
 
-Re-run the same command to update to the latest release.
+Re-run the same command to update.
 
 ### From source (Bleeding-Edge)
 

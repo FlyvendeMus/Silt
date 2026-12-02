@@ -1429,13 +1429,11 @@ impl App {
                 self.recompute_pkg_view();
                 self.set_status(StatusKind::Info, "Filter cleared.");
             }
-            KeyCode::Char('r') => {
-                if !self.pkg_loading {
-                    self.pkg_marked.clear();
-                    self.packages.clear();
-                    self.pkg_view.clear();
-                    self.start_pkg_load();
-                }
+            KeyCode::Char('r') if !self.pkg_loading => {
+                self.pkg_marked.clear();
+                self.packages.clear();
+                self.pkg_view.clear();
+                self.start_pkg_load();
             }
             _ => {}
         }

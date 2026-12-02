@@ -329,10 +329,11 @@ fn remove_path(path: &Path, interactive_sudo: bool) -> Removal {
             // Read-only directories we own (makepkg's `pkg/` is 0555, Go's
             // module cache too) block unlinking their children. Restore
             // write permission and retry before reaching for sudo.
-            if is_dir && make_tree_writable(path) {
-                if std::fs::remove_dir_all(path).is_ok() || path.symlink_metadata().is_err() {
-                    return Removal::Removed;
-                }
+            if is_dir
+                && make_tree_writable(path)
+                && (std::fs::remove_dir_all(path).is_ok() || path.symlink_metadata().is_err())
+            {
+                return Removal::Removed;
             }
             if is_root() {
                 return Removal::Failed(anyhow::anyhow!("{e}"));
