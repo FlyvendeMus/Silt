@@ -413,7 +413,12 @@ fn guard_recursive_delete(path: &Path) -> Result<()> {
         bail!("refusing to recursively delete {}", resolved.display());
     }
     // System directories and the home directory, per platform.
-    if crate::platform::protected_paths().contains(&resolved) {
+    // Compare both spellings: on merged-/usr systems `/bin` is a symlink to
+    // `/usr/bin`, so a protected path must match after resolving too.
+    let protected = crate::platform::protected_paths().into_iter().any(|p| {
+        p == resolved || p.canonicalize().is_ok_and(|c| c == resolved)
+    });
+    if protected {
         bail!("refusing to recursively delete {}", resolved.display());
     }
     Ok(())
